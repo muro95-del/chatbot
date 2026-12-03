@@ -947,3 +947,68 @@ def test_empty_farm_retries_soon_and_start_bots_enter_at_once():
     assert bool(bot.account.units) == bool(signal_now >= 0.5)
     if bot.account.units:
         assert bot.open_trade["entry_ts"] == str(up["timestamp"].iloc[1399])
+
+
+# ---------------- Steuerung aus dem Dashboard
+def test_control_builds_commands_and_tracks_running_state(tmp_path, monkeypatch):
+    import os
+    import time as _time
+
+    from botfarm import control
+
+    monkeypatch.setattr(control, "ROOT", str(tmp_path))
+    monkeypatch.setattr(control, "SETTINGS_FILE", str(tmp_path / "botfarm_settings.json"))
+    settings = control.load_settings()
+    assert settings == control.DEFAULTS
+    settings.update(capital=50.0, symbols=["BTC/USDT", "ETH/USDT"], news=False)
+    control.save_settings(settings)
+    assert control.load_settings()["capital"] == 50.0
+
+    paper = control.command("spielgeld", settings)
+    assert paper[2:4] == ["botfarm", "paper"] and "--short" in paper and "--no-news" in paper
+    assert paper[paper.index("--symbols") + 1] == "BTC/USDT,ETH/USDT"
+    real = control.command("echtgeld", settings)
+    assert "--real-orders" in real and "--uta" in real and "--max-leverage" not in real  # nie Hebel mit Echtgeld
+    assert "--real-orders" not in control.command("probelauf", settings)
+
+    assert control.running_mode() is None
+    demo = control.state_dir("spielgeld")
+    os.makedirs(demo)
+    (tmp_path / "botfarm_state_demo" / "state.json").write_text("{}")
+    assert control.running_mode() == "spielgeld"  # frisch gespeicherter Stand: laeuft
+    control.stop("spielgeld")
+    assert os.path.exists(os.path.join(demo, "QUIT")) and control.running_mode() is None
+    os.utime(os.path.join(demo, "state.json"), (_time.time() - 600, _time.time() - 600))
+    os.remove(os.path.join(demo, "QUIT"))
+    assert control.running_mode() is None  # alter Stand: laeuft nicht mehr
+    control.emergency("spielgeld")
+    assert os.path.exists(os.path.join(demo, "STOP"))
+    archived = control.reset("spielgeld")
+    assert not os.path.exists(demo) and os.path.exists(os.path.join(archived, "state.json"))  # nichts geloescht
+
+    live = control.state_dir("probelauf")
+    os.makedirs(live)
+    (tmp_path / "botfarm_state" / "state.json").write_text("{}")
+    (tmp_path / "botfarm_state" / "live.json").write_text('{"real_orders": true}')
+    assert control.running_mode() == "echtgeld"
+
+
+def test_quit_file_ends_the_loop_without_selling(tmp_path, monkeypatch):
+    from botfarm import cli
+
+    full = data.synthetic(2200, seed=5)
+    clock = {"t": 0.0}
+    monkeypatch.setattr(cli, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(cli.data, "from_exchange", lambda *a, **k: full.iloc[:1500].reset_index(drop=True))
+    monkeypatch.setattr(cli.data, "last_prices", lambda *a: {"BTC/USDT": float(full["close"].iloc[1499])})
+
+    def tick_sleep(s):
+        clock["t"] += s
+        if clock["t"] >= 30:
+            (tmp_path / "QUIT").write_text("")
+
+    monkeypatch.setattr(cli.time, "sleep", tick_sleep)
+    monkeypatch.setattr(cli.time, "time", lambda: clock["t"])
+    cli.main(["paper", "--exchange", "bitget", "--no-news", "--tick", "10", "--interval", "60"])  # endet von selbst
+    farm = Farm.load(str(tmp_path / "state.json"))
+    assert not farm.halted and clock["t"] == 30  # beendet, aber nichts verkauft und nicht angehalten

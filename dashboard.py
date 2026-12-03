@@ -10,20 +10,26 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from botfarm import Farm, FarmConfig, data, strategies
-from botfarm.cli import STATE_DIR
+from botfarm import Farm, FarmConfig, control, data, strategies
 from botfarm.farm import WARMUP
 
-STATE_FILE = os.path.join(STATE_DIR, "state.json")
-LIVE_FILE = os.path.join(STATE_DIR, "live.json")
-NEWS_FILE = os.path.join(STATE_DIR, "news.json")
-CHART_FILE = os.path.join(STATE_DIR, "chart.json")
+P: dict[str, str] = {}  # Dateien der gerade angezeigten Betriebsart
+
+
+def use_mode(mode: str) -> None:
+    folder = control.state_dir(mode)
+    P.update({name: os.path.join(folder, f"{name}.json") for name in ("state", "live", "news", "chart")})
+
+
 LEVEL_COLORS = {"tp": "#0ca30c", "secure": "#199e70", "trail": "#c98500", "sl": "#ec835a", "botstop": "#a0522d",
                 "liq": "#d03b3b"}
-BLUE, ORANGE = "#2a78d6", "#eb6834"
+BLUE, ORANGE = "#3987e5", "#d95926"
 STATUS = {"active": "🟢 aktiv", "probation": "🟡 Probezeit", "dead": "⚫ gestorben"}
-EVENT = {"stop": "🛑 Stop-Loss", "tp": "🎯 Take-Profit", "news": "📰 Nachricht", "birth": "🐣 Geburt", "activate": "✅ Start", "secure": "🔒 Sicherung", "death": "💀 Tod",
-         "halt": "⛔ Halt", "wait": "⏳ Warten", "llm_error": "⚠️ Claude"}
+EVENT = {"stop": "🛑 Stop-Loss", "tp": "🎯 Take-Profit", "news": "📰 Nachricht", "birth": "🐣 Geburt", "activate": "✅ Start",
+         "secure": "🔒 Sicherung", "death": "💀 Tod", "halt": "⛔ Halt", "wait": "⏳ Warten", "llm_error": "⚠️ Claude"}
+PAGES = ["Übersicht", "Bots & Charts", "Trades", "Markt & News", "Protokoll", "Einstellungen"]
+COINS = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "XRP/USDT", "BNB/USDT", "DOGE/USDT", "ADA/USDT", "LINK/USDT",
+         "AVAX/USDT", "TRX/USDT", "LTC/USDT", "DOT/USDT", "SUI/USDT", "TON/USDT"]
 
 st.set_page_config(page_title="Bot-Farm", page_icon="🤖", layout="wide")
 
@@ -44,10 +50,10 @@ def demo_state(seed: int, capital: float) -> dict:
 
 def render_news(farm: Farm) -> None:
     st.subheader("Nachrichten")
-    if not os.path.exists(NEWS_FILE):
+    if not os.path.exists(P["news"]):
         st.write("Noch keine Nachrichten gelesen.")
         return
-    with open(NEWS_FILE) as fh:
+    with open(P["news"]) as fh:
         feed = json.load(fh)
     note = f"Zuletzt gelesen: {feed['updated']} · Bewertung: {feed['method']}"
     if feed.get("errors"):
@@ -98,7 +104,7 @@ def _when(ts) -> str:
 
 
 def render_positions(farm: Farm) -> None:
-    st.subheader("Offene Positionen")
+    st.subheader("Alle offenen Positionen")
     rows = []
     for b in farm.alive:
         trade = b.open_trade
@@ -142,15 +148,20 @@ def render_positions(farm: Farm) -> None:
 
 
 def render_chart(farm: Farm) -> None:
-    if not os.path.exists(CHART_FILE) or not farm.bots:
+    if not os.path.exists(P["chart"]) or not farm.bots:
         return
-    with open(CHART_FILE) as fh:
+    with open(P["chart"]) as fh:
         chart = json.load(fh)
-    st.subheader("Chart je Bot")
     bots = sorted(farm.bots, key=lambda b: (not b.alive, b.open_trade is None, b.id))
     labels = {f"Bot {b.id} · {farm.symbol_of(b)} · " + ("investiert" if b.open_trade else "wartet" if b.alive else "tot"): b
               for b in bots}
+    wanted = st.session_state.pop("show_bot", None)
+    if wanted is not None:
+        st.session_state["chart_bot"] = next((k for k, b in labels.items() if b.id == wanted), list(labels)[0])
+    if st.session_state.get("chart_bot") not in labels:
+        st.session_state["chart_bot"] = list(labels)[0]
     bot = labels[st.selectbox("Bot auswählen", list(labels), key="chart_bot")]
+    render_bot_detail(farm, bot)
     data = chart.get(farm.symbol_of(bot))
     if not data or not data.get("candles"):
         st.write("Für diesen Coin liegen noch keine Kurse vor.")
@@ -163,8 +174,9 @@ def render_chart(farm: Farm) -> None:
     start = candles["Zeit"].iloc[0]
 
     layers = []
-    wick = alt.Chart(candles).mark_rule(color="#8a8a86").encode(
-        x=alt.X("Zeit:T", title=None), y=alt.Y("Low:Q", title=None, scale=alt.Scale(zero=False)), y2="High:Q")
+    wick = alt.Chart(candles).mark_rule(color="#6b6b66").encode(
+        x=alt.X("Zeit:T", title=None, axis=alt.Axis(format="%H:%M", labelColor="#a9a8a2")),
+        y=alt.Y("Low:Q", title=None, scale=alt.Scale(zero=False)), y2="High:Q")
     body = alt.Chart(candles).mark_bar(size=5).encode(
         x="Zeit:T", y="Open:Q", y2="Close:Q",
         color=alt.condition("datum.Close >= datum.Open", alt.value(BLUE), alt.value(ORANGE)),
@@ -197,20 +209,22 @@ def render_chart(farm: Farm) -> None:
     marks = []
     for t in bot.trades:
         if _local(t["entry_ts"]) >= start:
-            marks.append({"Zeit": t["entry_ts"], "Kurs": t["entry_price"], "Art": "Einstieg " + _side(t), "Form": "triangle-up"})
+            marks.append({"Zeit": t["entry_ts"], "Kurs": t["entry_price"], "Art": "Einstieg " + _side(t),
+                          "Form": "triangle-down" if t["side"] == "short" else "triangle-up"})
         for part in t["partials"]:
             if _local(part["ts"]) >= start:
                 marks.append({"Zeit": part["ts"], "Kurs": part["price"], "Art": "Teilverkauf: " + part["reason"], "Form": "diamond"})
         if t["exit_ts"] and _local(t["exit_ts"]) >= start:
             marks.append({"Zeit": t["exit_ts"], "Kurs": t["exit_price"],
-                          "Art": f"Ausstieg ({t['pnl']:+.2f}): {t['reason']}", "Form": "triangle-down"})
+                          "Art": f"Ausstieg ({t['pnl']:+.2f}): {t['reason']}", "Form": "cross"})
     if marks:
         marks = pd.DataFrame(marks)
         marks["Zeit"] = _local(marks["Zeit"])
-        layers.append(alt.Chart(marks).mark_point(size=160, filled=True, color="#0b0b0b", stroke="white", strokeWidth=2).encode(
+        layers.append(alt.Chart(marks).mark_point(size=180, filled=True, color="#f0efec", stroke="#0f1116", strokeWidth=2).encode(
             x="Zeit:T", y="Kurs:Q", shape=alt.Shape("Form:N", scale=None),
             tooltip=[alt.Tooltip("Zeit:T", format="%d.%m. %H:%M:%S"), alt.Tooltip("Kurs:Q", format=".6g"), "Art:N"]))
-    st.altair_chart(alt.layer(*layers).properties(height=420), width="stretch")
+    st.altair_chart(alt.layer(*layers).properties(height=440).configure_view(strokeWidth=0)
+                    .configure_axis(gridColor="#2a2e38", domainColor="#3a3e48", labelColor="#a9a8a2"), width="stretch")
     if far:
         st.caption("Außerhalb des Bildausschnitts: " + " · ".join(f"{lv['name']} bei {_price(lv['price'])}" for lv in far))
     st.caption(f"{strategies.describe(bot.genome)} · ▲ Einstieg · ◆ Teilverkauf (Gewinn gesichert) · ▼ Ausstieg · "
@@ -220,7 +234,7 @@ def render_chart(farm: Farm) -> None:
 
 
 def render_trades(farm: Farm) -> None:
-    st.subheader("Trades")
+    st.subheader("Alle Trades")
     rows = []
     for b in farm.bots:
         for t in b.trades:
@@ -242,200 +256,370 @@ def render_trades(farm: Farm) -> None:
     st.dataframe(table, hide_index=True, width="stretch", column_config={"Einstieg": price})
 
 
-def render(farm: Farm, demo: bool, real: dict | None = None) -> None:
-    start = farm.config.start_capital
-    total = farm.total_wealth()
-    in_bots = sum(farm.equity_of(b) for b in farm.alive)
+# ====================================================================== Bausteine
+CSS = """<style>
+.block-container {padding-top: 1.4rem; max-width: 1440px;}
+.kpi {background: #1a1d25; border: 1px solid #2a2e38; border-radius: 12px; padding: 14px 16px; height: 100%;}
+.kpi .l {color: #a9a8a2; font-size: .82rem; margin-bottom: 2px;}
+.kpi .v {font-size: 1.65rem; font-weight: 700; color: #e9e8e4; line-height: 1.25;}
+.kpi .s {font-size: .82rem; color: #a9a8a2;}
+.pill {display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: .78rem; font-weight: 600;
+       border: 1px solid #3a3e48; color: #e9e8e4; margin-left: 6px;}
+.run {background: #12351f; border-color: #1f7a3f;} .off {background: #2a2e38;} .real {background: #4a1c1c; border-color: #a33;}
+.up {color: #4cc27a !important;} .down {color: #ef6a55 !important;} .muted {color: #a9a8a2; font-size: .85rem;}
+.big {font-size: 1.45rem; font-weight: 700;}
+</style>"""
 
-    if demo:
-        st.info("Demo mit künstlichen Zufallskursen. Sie zeigt nur die Mechanik und sagt nichts über echte Gewinne aus.")
-    if farm.halted:
-        st.error(f"Farm angehalten: {farm.halted}")
-    if not demo:
-        kurse = " · ".join(f"{sym.split('/')[0]} **{_price(p)}**" for sym, p in farm.prices.items())
-        st.caption(f"Kurse: {kurse} · zuletzt aktualisiert: {_when(getattr(farm, 'tick_ts', None) or farm.last_ts)}")
-    st.caption(f"Letzte Kerze: {_when(farm.last_ts) if not demo else farm.last_ts} · {farm.bar_count} Kerzen verarbeitet"
-               + ("" if real else " · nur Spielgeld"))
 
-    if real and real.get("account"):
-        acct = real["account"]
-        coins = acct.get("coins") or {acct.get("base", ""): acct.get("base_total", 0.0)}
-        by_coin = {s.split("/")[0]: p for s, p in farm.prices.items()}
-        worth = acct["quote_total"] + sum(v * by_coin.get(c, 0.0) for c, v in coins.items())
-        st.subheader("Dein Bitget-Konto")
-        a = st.columns(4)
-        a[0].metric(f"Gesamtwert ({acct['quote']})", f"{worth:,.2f}")
-        a[1].metric(f"{acct['quote']} gesamt", f"{acct['quote_total']:,.2f}")
-        a[2].metric(f"{acct['quote']} frei", f"{acct['quote_free']:,.2f}")
-        held = ", ".join(f"{v:.6f} {c}" for c, v in coins.items() if v) or "keine"
-        a[3].metric("Coins im Konto", held if len(held) < 24 else f"{sum(1 for v in coins.values() if v)} Coins")
-        st.caption(f"Direkt von Bitget gelesen um {acct['ts']} (Handelskonto, nur die Coins des Bots: {held}). "
-                   "Der Bot nutzt davon nur sein Budget.")
-    elif real:
-        st.warning("Der echte Kontostand konnte noch nicht von Bitget gelesen werden. Schau ins Bot-Fenster.")
-    if real:
-        units = real["units"] if isinstance(real["units"], dict) else {real.get("symbol", ""): real["units"]}
-        value = real["cash"] + sum(u * farm.prices.get(sym, 0.0) for sym, u in units.items())
-        armed = bool(real["orders"]) and real["orders"][-1]["real"]
-        st.success(
-            f"**Anteil des Bots** · Wert {value:,.2f} bei Budget {real['budget']:,.2f} "
-            f"({value / real['budget'] - 1:+.1%}) · Gebühren {real['fees']:,.2f} · {len(real['orders'])} Orders"
-            + ("" if armed or not real["orders"] else " · Probelauf, es wurde nichts abgeschickt")
-        )
-        st.caption("Die Zahlen darunter sind die Buchführung der Farm. Sie weicht leicht vom echten Konto ab, "
-                   "weil echte Ausführungen nie genau zum Schlusskurs passieren.")
+def kpi(col, label: str, value: str, sub: str = "", cls: str = "") -> None:
+    col.markdown(f'<div class="kpi"><div class="l">{label}</div><div class="v {cls}">{value}</div>'
+                 f'<div class="s">{sub}</div></div>', unsafe_allow_html=True)
 
-    cols = st.columns(5)
-    cols[0].metric("Gesamtvermögen", f"{total:,.2f}", f"{total / start - 1:+.1%} seit Start")
-    cols[1].metric("Gesichert (Tresor)", f"{farm.vault:,.2f}")
-    cols[2].metric("In Bots", f"{in_bots:,.2f}")
-    cols[3].metric("Freie Reserve", f"{farm.treasury:,.2f}")
-    cols[4].metric("Bots am Leben", len(farm.alive), f"{len(farm.bots) - len(farm.alive)} gestorben", delta_color="off", delta_arrow="off")
 
-    render_positions(farm)
-    if not demo:
-        render_chart(farm)
-    render_trades(farm)
+def tone(x: float) -> str:
+    return "up" if x > 0 else "down" if x < 0 else ""
 
-    st.subheader("Vermögen im Zeitverlauf")
-    log = farm.wealth_log + [{"ts": farm.last_ts, "total": total, "vault": farm.vault}]
-    history = pd.DataFrame(log).drop_duplicates("ts", keep="last")
-    if len(history) < 2:
-        st.write("Noch zu wenig Verlauf. Der erste Punkt kommt nach einer Woche Laufzeit.")
+
+def open_result(farm: Farm, b) -> tuple[float, float]:
+    """Offenes Ergebnis des laufenden Trades in USDT und Prozent."""
+    trade = b.open_trade
+    acct = b.shadow if b.status == "probation" else b.account
+    price = farm.price_of(b)
+    value = max(acct.margin + acct.units * (price - acct.entry), 0.0)
+    pnl = value + trade["proceeds"] - trade["invested"]
+    return pnl, pnl / trade["invested"] * 100 if trade["invested"] else 0.0
+
+
+def render_bot_detail(farm: Farm, bot) -> None:
+    trade = bot.open_trade
+    c = st.columns(4)
+    profit = farm.profit_of(bot)
+    kpi(c[0], "Gewinn des Bots", f"{profit:+.2f}", f"Startgeld {bot.start_capital:.2f}", tone(profit))
+    if trade:
+        pnl, pct = open_result(farm, bot)
+        kpi(c[1], "Offene Position", _side(trade), f"seit {_when(trade['entry_ts'])} zu {_price(trade['entry_price'])}")
+        kpi(c[2], "Offenes Ergebnis", f"{pnl:+.2f}", f"{pct:+.2f} % · Kurs {_price(farm.price_of(bot))}", tone(pnl))
     else:
-        history["Zeit"] = _local(history["ts"])
-        long = history.rename(columns={"total": "Gesamtvermögen", "vault": "Gesichert"}).melt(
-            "Zeit", ["Gesamtvermögen", "Gesichert"], "Reihe", "Betrag")
-        chart = (
-            alt.Chart(long)
-            .mark_line(strokeWidth=2)
-            .encode(
-                x=alt.X("Zeit:T", title=None),
-                y=alt.Y("Betrag:Q", title=None),
-                color=alt.Color("Reihe:N", title=None,
-                                scale=alt.Scale(domain=["Gesamtvermögen", "Gesichert"], range=[BLUE, ORANGE]),
-                                legend=alt.Legend(orient="top")),
-                tooltip=[alt.Tooltip("Zeit:T", format="%d.%m.%Y %H:%M"), "Reihe:N", alt.Tooltip("Betrag:Q", format=",.2f")],
-            )
-            .properties(height=320)
-        )
-        st.altair_chart(chart, width="stretch")
+        kpi(c[1], "Position", "keine", "wartet auf ein Signal" if bot.alive else bot.death_reason)
+        kpi(c[2], "Kurs", _price(farm.price_of(bot)), farm.symbol_of(bot))
+    kpi(c[3], "Trades", str(len(bot.trades)), f"gesichert {bot.secured:.2f}")
+    levels = farm.levels(bot)
+    if levels:
+        st.markdown(" · ".join(f"**{lv['name']}** {_price(lv['price'])}" for lv in levels))
 
-    if farm.bots:
-        st.subheader("Gewinn je Bot")
-        profit = pd.DataFrame([
-            {"Bot": f"Bot {b.id} · {farm.symbol_of(b).split('/')[0]}"
-                    + (" Short" if b.side < 0 else "") + (f" {b.leverage}x" if b.leverage > 1 else "")
-                    + ("" if b.alive else " †"),
-             "Gewinn": round(farm.profit_of(b), 2),
-             "Ergebnis": "Gewinn" if farm.profit_of(b) >= 0 else "Verlust",
-             "Strategie": strategies.describe(b.genome)}
-            for b in farm.bots
-        ]).sort_values("Gewinn", ascending=False)
-        lo, hi = min(0.0, profit["Gewinn"].min()), max(0.0, profit["Gewinn"].max())
-        span = (hi - lo) or 1.0  # Platz links und rechts, damit die Zahlen nicht an die Achse stossen
-        base = alt.Chart(profit).encode(
-            y=alt.Y("Bot:N", sort=list(profit["Bot"]), title=None, axis=alt.Axis(labelLimit=260)),
-            x=alt.X("Gewinn:Q", title=None, scale=alt.Scale(domain=[lo - span * 0.15, hi + span * 0.15])),
-            tooltip=["Bot:N", alt.Tooltip("Gewinn:Q", format="+,.2f"), "Strategie:N"],
-        )
-        bars = base.mark_bar(cornerRadiusEnd=4, size=16).encode(
-            color=alt.Color("Ergebnis:N", title=None, legend=alt.Legend(orient="top"),
-                            scale=alt.Scale(domain=["Gewinn", "Verlust"], range=[BLUE, ORANGE])))
-        text = alt.Text("Gewinn:Q", format="+,.2f")
-        plus = base.transform_filter("datum.Gewinn >= 0").mark_text(align="left", dx=5).encode(text=text)
-        minus = base.transform_filter("datum.Gewinn < 0").mark_text(align="right", dx=-5).encode(text=text)
-        st.altair_chart((bars + plus + minus).properties(height=alt.Step(30)), width="stretch")
-        st.caption("Gewinn = Konto + bereits Gesichertes + an Kinder Gegebenes − Startgeld. † = gestorben.")
 
-    if not demo and farm.market:
-        st.subheader("Markt live")
-        rows = [
-            {"Coin": sym.split("/")[0],
-             "Kurs": farm.prices.get(sym, m["price"]),
-             "24 h": m["change_24h"] * 100,
-             "Trend": {"aufwärts": "↗ aufwärts", "abwärts": "↘ abwärts"}.get(m["trend"], "→ seitwärts"),
-             "RSI": m["rsi"],
-             "Schwankung/Tag": m["volatility_day"] * 100,
-             "Nachrichten": farm.news.get(sym.split("/")[0], 0.0),
-             "Bots": sum(1 for b in farm.alive if farm.symbol_of(b) == sym)}
-            for sym, m in farm.market.items()
-        ]
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config={
-            "Kurs": st.column_config.NumberColumn(format="%.4g"),
-            "24 h": st.column_config.NumberColumn(format="%+.2f %%"),
-            "Schwankung/Tag": st.column_config.NumberColumn(format="%.1f %%"),
-            "Nachrichten": st.column_config.NumberColumn(format="%+.2f", help="Stimmung von −1 (sehr schlecht) bis +1 (sehr gut)"),
-        })
-        st.caption("RSI über 70 gilt als überkauft, unter 30 als überverkauft. Trend aus den gleitenden "
-                   "Durchschnitten über 50 und 200 Kerzen.")
+# ====================================================================== Seiten
+def page_overview(farm: Farm, real: dict | None, demo: bool = False) -> None:
+    start, total = farm.config.start_capital, farm.total_wealth()
+    gain = total - start
+    open_bots = [b for b in farm.alive if b.open_trade]
+    c = st.columns(5)
+    kpi(c[0], "Gesamtvermögen", f"{total:,.2f}", f"Start {start:,.2f}")
+    kpi(c[1], "Gewinn seit Start", f"{gain:+,.2f}", f"{gain / start:+.2%}", tone(gain))
+    kpi(c[2], "Gesichert (Tresor)", f"{farm.vault:,.2f}", "wird nicht mehr gehandelt")
+    kpi(c[3], "Offene Positionen", str(len(open_bots)), f"{sum(open_result(farm, b)[0] for b in open_bots):+.2f} offen")
+    kpi(c[4], "Bots", f"{len(farm.alive)} aktiv", f"{len(farm.bots) - len(farm.alive)} gestorben")
+    if farm.halted:
+        st.error(f"Angehalten: {farm.halted}")
 
-    if not demo:
-        render_news(farm)
+    if real:
+        st.write("")
+        acct = real.get("account")
+        units = real["units"] if isinstance(real["units"], dict) else {real.get("symbol", ""): real["units"]}
+        share = real["cash"] + sum(u * farm.prices.get(sym, 0.0) for sym, u in units.items())
+        c = st.columns(4)
+        if acct:
+            coins = acct.get("coins") or {}
+            by_coin = {s.split("/")[0]: p for s, p in farm.prices.items()}
+            worth = acct["quote_total"] + sum(v * by_coin.get(k, 0.0) for k, v in coins.items())
+            kpi(c[0], "Bitget-Konto gesamt", f"{worth:,.2f} {acct['quote']}", f"gelesen {acct['ts']}")
+            kpi(c[1], f"{acct['quote']} frei", f"{acct['quote_free']:,.2f}", f"gesamt {acct['quote_total']:,.2f}")
+        else:
+            kpi(c[0], "Bitget-Konto", "–", "noch nicht gelesen")
+        kpi(c[2], "Anteil des Bots", f"{share:,.2f}", f"Budget {real['budget']:,.2f} ({share / real['budget'] - 1:+.1%})",
+            tone(share - real["budget"]))
+        armed = real.get("real_orders")
+        kpi(c[3], "Orders", str(len(real["orders"])), "echt" if armed else "Probelauf, nichts abgeschickt")
 
     st.subheader("Bots")
-    if not farm.bots:
-        st.write("Noch kein Bot. Bisher hat keine Strategie den Backtest bestanden.")
+    alive = sorted(farm.alive, key=lambda b: (b.open_trade is None, -farm.profit_of(b)))
+    if not alive:
+        st.info("Gerade lebt kein Bot. Der Bot sucht regelmäßig nach einer neuen Strategie.")
+    cols = st.columns(3)
+    for k, b in enumerate(alive):
+        with cols[k % 3].container(border=True):
+            coin = farm.symbol_of(b).split("/")[0]
+            side = ("Short" if b.side < 0 else "Long") + (f" {b.leverage}x" if b.leverage > 1 else "")
+            probe = " · Probezeit" if b.status == "probation" else ""
+            st.markdown(f'**Bot {b.id} · {coin}** <span class="pill">{side}</span>'
+                        f'<span class="muted">{probe}</span>', unsafe_allow_html=True)
+            profit = farm.profit_of(b)
+            st.markdown(f'<div class="big {tone(profit)}">{profit:+.2f} USDT</div>', unsafe_allow_html=True)
+            if b.open_trade:
+                pnl, pct = open_result(farm, b)
+                t = b.open_trade
+                icon = "📉" if t["side"] == "short" else "📈"
+                st.markdown(f"{icon} im Markt seit {_when(t['entry_ts'])[7:]} zu {_price(t['entry_price'])}  \n"
+                            f'offen <span class="{tone(pnl)}">{pnl:+.2f} ({pct:+.2f} %)</span>', unsafe_allow_html=True)
+                lv = {x["name"]: x["price"] for x in farm.levels(b)}
+                marks = [f"{n} {_price(lv[n])}" for n in ("Stop-Loss", "Take-Profit 1", "Take-Profit 2") if n in lv]
+                st.markdown(f'<span class="muted">{" · ".join(marks) or "kein Stop-Loss gesetzt"}</span>',
+                            unsafe_allow_html=True)
+            else:
+                st.markdown("💤 wartet auf ein Einstiegssignal  \n&nbsp;")
+                st.markdown('<span class="muted">&nbsp;</span>', unsafe_allow_html=True)
+            st.markdown(f'<span class="muted">{strategies.describe(b.genome)[:60]}</span>', unsafe_allow_html=True)
+            if not demo and st.button("📊 Chart ansehen", key=f"chart_{b.id}", width="stretch",
+                                      on_click=goto, args=("Bots & Charts", b.id)):
+                st.rerun(scope="app")
+    dead = [b for b in farm.bots if not b.alive]
+    if dead:
+        with st.expander(f"Gestorbene Bots ({len(dead)})"):
+            st.dataframe(pd.DataFrame([{"Bot": b.id, "Coin": farm.symbol_of(b).split("/")[0], "Gewinn": round(farm.profit_of(b), 2),
+                                        "Grund": b.death_reason, "Strategie": strategies.describe(b.genome)} for b in dead]),
+                         hide_index=True, width="stretch")
+
+    left, right = st.columns(2)
+    with left:
+        st.subheader("Vermögen")
+        log = farm.wealth_log + [{"ts": farm.last_ts, "total": total, "vault": farm.vault}]
+        history = pd.DataFrame(log).drop_duplicates("ts", keep="last")
+        if len(history) < 2:
+            st.caption("Der Verlauf füllt sich mit der Zeit (ein Punkt je Bilanz-Runde).")
+        else:
+            history["Zeit"] = _local(history["ts"])
+            long = history.rename(columns={"total": "Gesamtvermögen", "vault": "Gesichert"}).melt(
+                "Zeit", ["Gesamtvermögen", "Gesichert"], "Reihe", "Betrag")
+            st.altair_chart(alt.Chart(long).mark_line(strokeWidth=2).encode(
+                x=alt.X("Zeit:T", title=None, axis=alt.Axis(format="%d.%m. %H:%M")), y=alt.Y("Betrag:Q", title=None),
+                color=alt.Color("Reihe:N", title=None, legend=alt.Legend(orient="top"),
+                                scale=alt.Scale(domain=["Gesamtvermögen", "Gesichert"], range=[BLUE, "#c98500"])),
+                tooltip=[alt.Tooltip("Zeit:T", format="%d.%m. %H:%M"), "Reihe:N", alt.Tooltip("Betrag:Q", format=",.2f")],
+            ).properties(height=260).configure_view(strokeWidth=0).configure_axis(gridColor="#2a2e38"), width="stretch")
+    with right:
+        st.subheader("Gewinn je Bot")
+        if farm.bots:
+            profit = pd.DataFrame([{"Bot": f"Bot {b.id} · {farm.symbol_of(b).split('/')[0]}" + ("" if b.alive else " †"),
+                                    "Gewinn": round(farm.profit_of(b), 2)} for b in farm.bots]).sort_values("Gewinn", ascending=False)
+            lo, hi = min(0.0, profit["Gewinn"].min()), max(0.0, profit["Gewinn"].max())
+            span = (hi - lo) or 1.0
+            base = alt.Chart(profit).encode(
+                y=alt.Y("Bot:N", sort=list(profit["Bot"]), title=None),
+                x=alt.X("Gewinn:Q", title=None, scale=alt.Scale(domain=[lo - span * .2, hi + span * .2])),
+                tooltip=["Bot:N", alt.Tooltip("Gewinn:Q", format="+,.2f")])
+            bars = base.mark_bar(cornerRadiusEnd=4, size=14).encode(
+                color=alt.condition("datum.Gewinn >= 0", alt.value(BLUE), alt.value(ORANGE)))
+            text = alt.Text("Gewinn:Q", format="+,.2f")
+            labels = (base.transform_filter("datum.Gewinn >= 0").mark_text(align="left", dx=5, color="#e9e8e4").encode(text=text)
+                      + base.transform_filter("datum.Gewinn < 0").mark_text(align="right", dx=-5, color="#e9e8e4").encode(text=text))
+            st.altair_chart((bars + labels).properties(height=alt.Step(26)).configure_view(strokeWidth=0)
+                            .configure_axis(gridColor="#2a2e38"), width="stretch")
+
+
+def page_charts(farm: Farm) -> None:
+    render_chart(farm)
+    render_positions(farm)
+
+
+def page_trades(farm: Farm) -> None:
+    render_trades(farm)
+
+
+def page_market(farm: Farm) -> None:
+    st.subheader("Markt live")
+    if not farm.market:
+        st.write("Noch keine Marktdaten.")
     else:
-        only_alive = st.toggle("Nur lebende Bots zeigen", value=False)
-        rows = [
-            {
-                "Bot": b.id,
-                "Eltern": str(b.parent_id) if b.parent_id else "–",
-                "Generation": b.generation,
-                "Status": STATUS[b.status],
-                "Coin": farm.symbol_of(b).split("/")[0],
-                "Richtung": ("Short" if b.side < 0 else "Long") + (f" {b.leverage}x" if b.leverage > 1 else ""),
-                "Position": "–" if not b.alive else ("📈 investiert" if (b.shadow or b.account).units != 0 else "💤 wartet"),
-                "Startgeld": b.start_capital,
-                "Konto": farm.equity_of(b),
-                "Gesichert": b.secured,
-                "An Kinder": b.given,
-                "Gewinn": farm.profit_of(b),
-                "Strategie": strategies.describe(b.genome),
-                "Todesursache": b.death_reason,
-            }
-            for b in farm.bots if b.alive or not only_alive
-        ]
-        money = st.column_config.NumberColumn(format="%.2f")
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
-                     column_config={k: money for k in ("Startgeld", "Konto", "Gesichert", "An Kinder", "Gewinn")})
+        rows = [{"Coin": sym.split("/")[0], "Kurs": farm.prices.get(sym, m["price"]), "24 h": m["change_24h"] * 100,
+                 "Trend": {"aufwärts": "↗ aufwärts", "abwärts": "↘ abwärts"}.get(m["trend"], "→ seitwärts"),
+                 "RSI": m["rsi"], "Schwankung/Tag": m["volatility_day"] * 100,
+                 "Nachrichten": farm.news.get(sym.split("/")[0], 0.0),
+                 "Bots": sum(1 for b in farm.alive if farm.symbol_of(b) == sym)} for sym, m in farm.market.items()]
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config={
+            "Kurs": st.column_config.NumberColumn(format="%.6g"),
+            "24 h": st.column_config.NumberColumn(format="%+.2f %%"),
+            "Schwankung/Tag": st.column_config.NumberColumn(format="%.1f %%"),
+            "Nachrichten": st.column_config.NumberColumn(format="%+.2f", help="−1 sehr schlecht bis +1 sehr gut")})
+    render_news(farm)
 
-    st.subheader("Letzte Ereignisse")
-    events = [
-        {"Zeit": _when(e["ts"]), "Art": EVENT.get(e["type"], e["type"]), "Bot": str(e["bot"]) if e["bot"] else "–", "Was ist passiert": e["message"]}
-        for e in reversed(farm.events[-40:])
-    ]
-    if events:
-        st.dataframe(pd.DataFrame(events), hide_index=True, width="stretch")
+
+def page_log(farm: Farm | None, mode: str) -> None:
+    st.subheader("Bot-Fenster")
+    tail = control.log_tail(mode, 60)
+    st.code(tail or "Noch keine Ausgabe.", language=None)
+    if farm:
+        st.subheader("Ereignisse")
+        events = [{"Zeit": _when(e["ts"]), "Art": EVENT.get(e["type"], e["type"]),
+                   "Bot": str(e["bot"]) if e["bot"] else "–", "Was ist passiert": e["message"]}
+                  for e in reversed(farm.events[-80:])]
+        st.dataframe(pd.DataFrame(events), hide_index=True, width="stretch") if events else st.write("Noch keine.")
+
+
+def page_settings() -> None:
+    cfg = control.load_settings()
+    st.subheader("Einstellungen")
+    st.caption("Gelten beim nächsten Start. Ein laufender Bot behält seine Einstellungen, bis du ihn neu startest.")
+    with st.form("settings"):
+        c = st.columns(3)
+        capital = c[0].number_input("Startgeld (USDT)", min_value=10.0, value=float(cfg["capital"]), step=10.0)
+        start_bots = c[1].slider("Start-Bots", 1, 6, int(cfg["start_bots"]), help="Auf so viele Bots wird das Startgeld verteilt")
+        timeframe = c[2].selectbox("Kerzen", ["5m", "15m", "1h", "4h"], index=["5m", "15m", "1h", "4h"].index(cfg["timeframe"]),
+                                   help="Kürzer = mehr Trades, aber mehr Gebühren")
+        symbols = st.multiselect("Coins", sorted(set(COINS) | set(cfg["symbols"])), default=cfg["symbols"])
+        c = st.columns(3)
+        leverage = c[0].slider("Höchster Hebel (nur Spielgeld)", 1, 5, int(cfg["max_leverage"]))
+        short = c[1].toggle("Short erlauben (nur Spielgeld)", value=bool(cfg["short"]))
+        news = c[2].toggle("Nachrichten auswerten", value=bool(cfg["news"]))
+        if st.form_submit_button("💾 Speichern", type="primary"):
+            if not symbols:
+                st.error("Mindestens einen Coin auswählen.")
+            else:
+                control.save_settings({"capital": capital, "symbols": symbols, "timeframe": timeframe,
+                                       "start_bots": start_bots, "max_leverage": leverage, "short": short, "news": news})
+                st.success("Gespeichert. Gilt beim nächsten Start.")
+    st.caption("Stop-Loss 2× und Take-Profits 2× / 4× der normalen Schwankung (ATR). Mit echtem Geld handelt der Bot "
+               "ohne Hebel und ohne Short.")
+
+    st.subheader("Bitget-Zugang")
+    st.write("✅ Schlüssel sind eingetragen." if control.keys_present() else
+             "Noch keine Schlüssel. Nötig für Probelauf und Echtgeld, nicht für Spielgeld.")
+    with st.form("keys"):
+        key = st.text_input("API-Key", type="password")
+        secret = st.text_input("Secret Key", type="password")
+        phrase = st.text_input("Passphrase", type="password")
+        if st.form_submit_button("🔑 Schlüssel speichern"):
+            control.store_keys({"BOTFARM_API_KEY": key, "BOTFARM_API_SECRET": secret, "BOTFARM_API_PASSPHRASE": phrase})
+            st.success("Gespeichert (nur auf diesem Rechner, im Windows-Benutzerkonto).")
+    st.caption("Lege den Schlüssel bei Bitget nur mit Handels-Rechten an, ohne Auszahlung.")
+
+
+def goto(page: str, bot_id: int | None = None) -> None:
+    st.session_state["goto"] = page
+    if bot_id is not None:
+        st.session_state["show_bot"] = bot_id
+
+
+# ====================================================================== Steuerung
+@st.dialog("Mit echtem Geld starten")
+def confirm_real() -> None:
+    cfg = control.load_settings()
+    st.warning(f"Der Bot kauft und verkauft auf Bitget mit bis zu **{cfg['capital']:.2f} USDT** echtem Geld. "
+               "Verluste sind möglich.")
+    ok = st.text_input("Zum Starten **JA** eintippen")
+    if st.button("Echtgeld starten", type="primary", disabled=ok.strip().upper() != "JA"):
+        control.start("echtgeld", cfg)
+        st.rerun(scope="app")
+
+
+@st.dialog("Not-Aus")
+def confirm_emergency(mode: str) -> None:
+    st.write("Der Bot verkauft **alle Positionen** und handelt danach nicht mehr. Weiter geht es erst mit "
+             "„Neu anfangen“.")
+    if st.button("⛔ Jetzt alles verkaufen", type="primary"):
+        control.emergency(mode)
+        st.rerun()
+
+
+@st.dialog("Neu anfangen")
+def confirm_reset(mode: str) -> None:
+    st.write("Der bisherige Stand dieser Betriebsart wird zur Seite gelegt (nicht gelöscht). Beim nächsten Start "
+             "beginnt der Bot mit dem eingestellten Startgeld von vorn.")
+    if st.button("Neu anfangen", type="primary"):
+        control.reset(mode)
+        st.rerun()
+
+
+def control_bar(mode: str) -> None:
+    running = control.running_mode()
+    here = running == mode or (running == "echtgeld" and mode == "probelauf") or (running == "probelauf" and mode == "echtgeld")
+    c = st.columns([1.6, 1, 1, 1, 1.2], vertical_alignment="center")
+    if running:
+        cls = "real" if running == "echtgeld" else "run"
+        c[0].markdown(f'<span class="pill {cls}">● läuft: {control.MODES[running]["label"]}</span>', unsafe_allow_html=True)
     else:
-        st.write("Noch keine Ereignisse.")
+        c[0].markdown('<span class="pill off">○ gestoppt</span>', unsafe_allow_html=True)
+    if c[1].button("▶ Starten", type="primary", width="stretch", disabled=bool(running)):
+        if mode != "spielgeld" and not control.keys_present():
+            st.session_state["flash"] = "Für diese Betriebsart braucht der Bot deine Bitget-Schlüssel. Trag sie unten ein."
+            st.session_state["goto"] = "Einstellungen"
+            st.rerun(scope="app")
+        elif mode == "echtgeld":
+            confirm_real()
+        else:
+            control.start(mode, control.load_settings())
+            st.rerun(scope="app")
+    if c[2].button("■ Beenden", width="stretch", disabled=not here,
+                   help="Bot stoppen, Positionen bleiben stehen (bei Echtgeld auch auf Bitget)"):
+        control.stop(running)
+        st.rerun(scope="app")
+    if c[3].button("⛔ Not-Aus", width="stretch", disabled=not here, help="Alles verkaufen und anhalten"):
+        confirm_emergency(running)
+    if c[4].button("↺ Neu anfangen", width="stretch", disabled=bool(here),
+                   help="Stand zur Seite legen und beim nächsten Start von vorn beginnen"):
+        confirm_reset(mode)
 
 
-st.title("🤖 Bot-Farm")
-has_state = os.path.exists(STATE_FILE)
-with st.sidebar:
-    st.header("Datenquelle")
-    source = st.radio("Was anzeigen?", ["Laufende Farm", "Demo-Simulation"], index=0 if has_state else 1)
-    if source == "Demo-Simulation":
-        seed = st.number_input("Zufalls-Startwert", min_value=1, max_value=999, value=2)
-        capital = st.number_input("Startgeld", min_value=10.0, value=100.0, step=10.0)
-    else:
-        auto = st.toggle("Live aktualisieren (alle 5 Sekunden)", value=True)
-        st.button("Jetzt neu laden")
+# ====================================================================== Seite aufbauen
+st.markdown(CSS, unsafe_allow_html=True)
+running = control.running_mode()
+st.markdown("## 🤖 Bot-Farm")
+if "mode" not in st.session_state:
+    st.session_state["mode"] = running or "spielgeld"
+row = st.columns([1.25, 2.75], vertical_alignment="center")
+with row[0]:
+    mode = st.segmented_control("Betriebsart", list(control.MODES), key="mode", label_visibility="collapsed",
+                                format_func=lambda m: {"spielgeld": "🎮 Spielgeld", "probelauf": "🧪 Probelauf",
+                                                       "echtgeld": "💶 Echtgeld"}[m]) or "spielgeld"
+use_mode(mode)
 
-if source == "Demo-Simulation":
-    render(Farm.from_dict(demo_state(int(seed), float(capital))), demo=True)
-elif not has_state:
-    st.warning("Es läuft noch keine Farm. Starte sie in einem Terminal und lade dann neu:")
-    st.code("python -m botfarm paper --exchange bitget --symbols BTC/USDT,ETH/USDT,SOL/USDT --capital 100 --start-bots 3", language="bash")
+
+@st.fragment(run_every=5)
+def live_bar() -> None:
+    control_bar(mode)
+
+
+with row[1]:
+    live_bar()
+if "goto" in st.session_state:  # Seitenwechsel aus einem Button (vor dem Anlegen der Navigation)
+    st.session_state["page"] = st.session_state.pop("goto")
+if "page" not in st.session_state:
+    st.session_state["page"] = "Übersicht"
+page = st.segmented_control("Seite", PAGES, key="page", label_visibility="collapsed") or "Übersicht"
+if flash := st.session_state.pop("flash", None):
+    st.warning(flash)
+st.divider()
+
+
+def load() -> tuple[Farm | None, dict | None]:
+    if not os.path.exists(P["state"]):
+        return None, None
+    real = None
+    if mode != "spielgeld" and os.path.exists(P["live"]):
+        with open(P["live"]) as fh:
+            real = json.load(fh)
+    return Farm.load(P["state"]), real
+
+
+if page == "Einstellungen":
+    page_settings()
 else:
-    @st.fragment(run_every=5 if auto else None)
-    def live() -> None:
-        real = None
-        if os.path.exists(LIVE_FILE):
-            with open(LIVE_FILE) as fh:
-                real = json.load(fh)
-        render(Farm.load(STATE_FILE), demo=False, real=real)
+    @st.fragment(run_every=5)
+    def live_page() -> None:
+        farm, real = load()
+        if farm is None:
+            if page == "Protokoll":
+                page_log(None, mode)
+                return
+            st.info("Noch kein Stand für diese Betriebsart. Klick oben auf **▶ Starten**. Der Bot sucht dann eine "
+                    "Minute lang nach Strategien, danach erscheint hier alles live.")
+            if st.toggle("Bis dahin eine Demo mit Zufallskursen ansehen"):
+                st.caption("Nur zur Anschauung: künstliche Kurse, sagt nichts über echte Gewinne aus.")
+                page_overview(Farm.from_dict(demo_state(2, 100.0)), None, demo=True)
+            return
+        kurse = " · ".join(f"{sym.split('/')[0]} {_price(p)}" for sym, p in farm.prices.items())
+        st.caption(f"Stand {_when(getattr(farm, 'tick_ts', None) or farm.last_ts)} · {kurse}")
+        {"Übersicht": lambda: page_overview(farm, real), "Bots & Charts": lambda: page_charts(farm),
+         "Trades": lambda: page_trades(farm), "Markt & News": lambda: page_market(farm),
+         "Protokoll": lambda: page_log(farm, mode)}[page]()
 
-    live()
+    live_page()

@@ -39,6 +39,7 @@ if not exist ".installiert" (
   echo ok> ".installiert"
 )
 
+if /i "%1"=="app" goto app
 if /i "%1"=="spielgeld" goto spielgeld
 
 rem --- Bitget-Schluessel einmalig abfragen und im Windows-Benutzerkonto speichern ---
@@ -98,4 +99,15 @@ echo.
 py -3.14 -m botfarm paper --exchange bitget --symbols "%SYMBOLS%" --timeframe %TIMEFRAME% --capital %CAPITAL% --max-leverage %MAX_LEVERAGE% %SHORT% --start-bots %START_BOTS% --dashboard
 echo.
 echo Der Bot wurde beendet.
+pause
+
+:app
+rem Steuerzentrale im Browser: dort wird der Bot gestartet, beendet und eingestellt.
+echo.
+echo Bot-Farm laeuft. Das Dashboard oeffnet sich gleich im Browser: http://localhost:8501
+echo Dieses Fenster offen lassen, solange du das Dashboard nutzt.
+echo Ein gestarteter Bot laeuft auch weiter, wenn du dieses Fenster schliesst.
+echo.
+start "" cmd /c "timeout /t 6 >nul & start http://localhost:8501"
+py -3.14 -m streamlit run dashboard.py --server.headless true --server.port 8501
 pause

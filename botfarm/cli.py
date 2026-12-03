@@ -106,6 +106,9 @@ def _run(args, live: bool) -> None:
     state = os.path.join(STATE_DIR, "state.json")
     live_file = os.path.join(STATE_DIR, "live.json")
     stop_file = os.path.join(STATE_DIR, "STOP")
+    quit_file = os.path.join(STATE_DIR, "QUIT")
+    if os.path.exists(quit_file):
+        os.remove(quit_file)
     if live and os.path.exists(live_file):
         with open(live_file) as fh:
             was_real = bool(json.load(fh).get("real_orders"))
@@ -195,11 +198,13 @@ def _loop(args, live: bool, state: str, live_file: str, stop_file: str, check_fi
         farm.market = data.analyse(frames, farm.config.bar_minutes)
         chart.candles(frames)
         shown = _settle(farm, executor, state, stop_file, check_file, shown, summary=True)
-        if farm.halted or args.once:
+        if farm.halted or args.once or _quit(state):
             return
         # Bis zur naechsten Kerzen-Abfrage: Kurs in Echtzeit verfolgen.
         deadline = time.time() + args.interval
         while time.time() < deadline and not farm.halted:
+            if _quit(state):
+                return
             time.sleep(args.tick)
             try:
                 prices = data.last_prices(args.exchange, farm.config.symbols)
@@ -214,6 +219,15 @@ def _loop(args, live: bool, state: str, live_file: str, stop_file: str, check_fi
             shown = _settle(farm, executor, state, stop_file, check_file, shown, summary=False)
         if farm.halted:
             return
+
+
+def _quit(state: str) -> bool:
+    """Beenden per QUIT-Datei (aus dem Dashboard): Stand ist gespeichert, Positionen bleiben."""
+    path = os.path.join(os.path.dirname(state), "QUIT")
+    if os.path.exists(path):
+        print("Bot beendet (Positionen bleiben unveraendert).")
+        return True
+    return False
 
 
 class Chart:

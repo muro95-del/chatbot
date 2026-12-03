@@ -168,3 +168,6 @@ botfarm_state/
 # Bot-Farm: Installationsmarker und archivierte Probelaeufe
 .installiert
 botfarm_state_*/
+botfarm_settings.json
+botfarm_runner.json
+botfarm_state_demo/

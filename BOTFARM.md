@@ -8,20 +8,24 @@ Es gibt drei Betriebsarten: Spielgeld (`paper`), Probelauf an der echten Börse 
 Orders nur an) und echte Orders (`live --real-orders`). Die Anbindung für echte Orders ist nur
 gegen eine nachgebaute Börse getestet, noch nie gegen eine echte.
 
-## Windows: per Doppelklick starten
+## Windows: Bot-Farm per Doppelklick
 
-Im Ordner liegen vier Dateien zum Doppelklicken:
+Doppelklick auf **`Bot-Farm öffnen.bat`**. Das öffnet die Steuerzentrale im Browser
+(http://localhost:8501). Dort:
 
-- `Bot starten - Spielgeld.bat`: echte Kurse, erfundenes Geld, braucht keinen Bitget-Schlüssel.
-- `Bot starten - Probelauf.bat`: verbindet sich mit Bitget, kauft aber nichts.
-- `Bot starten - ECHTGELD.bat`: handelt mit echtem Geld, nach Eingabe von `JA`.
-- `Bot stoppen (Not-Aus).bat`: der laufende Bot verkauft alles und hält an.
+- **Betriebsart** wählen: 🎮 Spielgeld (echte Kurse, erfundenes Geld), 🧪 Probelauf (Bitget-Konto,
+  keine Orders) oder 💶 Echtgeld (nach Eingabe von `JA`).
+- **▶ Starten**, **■ Beenden** (Positionen bleiben stehen), **⛔ Not-Aus** (alles verkaufen und
+  anhalten), **↺ Neu anfangen** (alten Stand zur Seite legen).
+- Seiten: **Übersicht** (Karten je Bot mit Gewinn, Position, Stop-Loss und Take-Profits),
+  **Bots & Charts**, **Trades**, **Markt & News**, **Protokoll** (Ausgabe des Bots, Ereignisse) und
+  **Einstellungen** (Startgeld, Coins, Kerzen, Start-Bots, Hebel, Short, Nachrichten,
+  Bitget-Schlüssel).
 
-`Desktop-Verknuepfungen erstellen.bat` legt diese Starter einmalig auf den Desktop.
-
-Beim ersten Start werden die Pakete installiert und die Bitget-API-Daten abgefragt. Sie werden
-im Windows-Benutzerkonto gespeichert, nicht im Ordner. Budget, Coins und Hebel stehen oben in
-`windows/run.bat`. Das Fenster muss offen bleiben, solange der Bot laufen soll.
+Der Bot läuft im Hintergrund weiter, auch wenn Browser oder Fenster geschlossen werden. Beenden
+geht über **■ Beenden** im Dashboard oder `Bot stoppen (Not-Aus).bat`.
+`Desktop-Verknuepfungen erstellen.bat` legt „Bot-Farm“ und „Bot stoppen (Not-Aus)“ auf den
+Desktop. Die älteren Startdateien (`Bot starten - …`) funktionieren weiter.
 
 ## Starten
 
