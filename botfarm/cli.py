@@ -52,6 +52,7 @@ def _symbols(args) -> tuple[str, ...]:
 def _config(args) -> FarmConfig:
     minutes = {"m": 1, "h": 60, "d": 1440}[args.timeframe[-1]] * int(args.timeframe[:-1])
     config = FarmConfig(start_capital=args.capital, use_llm=args.llm, seed=args.seed, symbols=_symbols(args),
+                        start_bots=max(1, args.start_bots),
                         max_leverage=max(1, args.max_leverage), allow_short=args.short, bar_minutes=minutes)
     if args.milestones:
         config.milestones = tuple(sorted(float(x) for x in args.milestones.split(",")))
@@ -158,6 +159,7 @@ def _loop(args, live: bool, state: str, live_file: str, stop_file: str, check_fi
     farm = Farm.load(state) if os.path.exists(state) else None
     shown = len(farm.events) if farm else 0
     watcher = None if args.no_news else news.Watcher(os.path.join(STATE_DIR, "news.json"), _symbols(args))
+    chart = Chart(os.path.join(STATE_DIR, "chart.json"))
     mood: dict = {}
     while True:
         if watcher and watcher.due():
@@ -176,8 +178,7 @@ def _loop(args, live: bool, state: str, live_file: str, stop_file: str, check_fi
         wanted = _config(args)
         if farm is None:
             wanted.symbols = tuple(frames)
-            farm = Farm.start(wanted, frames, len(df) - 1)
-            farm.news = mood
+            farm = Farm.start(wanted, frames, len(df) - 1, news=mood)  # Nachrichten zaehlen schon beim Einstieg
         else:
             # Coins und Hebel gelten immer so, wie der Bot gerade gestartet wurde.
             farm.config.symbols = tuple(frames)
@@ -192,6 +193,7 @@ def _loop(args, live: bool, state: str, live_file: str, stop_file: str, check_fi
             for i in new:
                 farm.step(frames, i)
         farm.market = data.analyse(frames, farm.config.bar_minutes)
+        chart.candles(frames)
         shown = _settle(farm, executor, state, stop_file, check_file, shown, summary=True)
         if farm.halted or args.once:
             return
@@ -206,10 +208,39 @@ def _loop(args, live: bool, state: str, live_file: str, stop_file: str, check_fi
             if watcher and watcher.due():
                 mood = _read_news(watcher, mood)
                 farm.news = mood
-            farm.tick(prices, time.strftime("%Y-%m-%d %H:%M:%S"))
+            now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
+            farm.tick(prices, now)
+            chart.ticks(prices, now)
             shown = _settle(farm, executor, state, stop_file, check_file, shown, summary=False)
         if farm.halted:
             return
+
+
+class Chart:
+    """Letzte Kerzen und Live-Kurse je Coin fuer die Diagramme im Dashboard (Zeiten in UTC)."""
+
+    def __init__(self, path: str):
+        self.path, self.data = path, {}
+
+    def candles(self, frames: dict) -> None:
+        for symbol, df in frames.items():
+            tail = df.tail(120)
+            entry = self.data.setdefault(symbol, {"ticks": []})
+            entry["candles"] = [[str(t), float(o), float(h), float(lo), float(c)] for t, o, h, lo, c in
+                                zip(tail["timestamp"], tail["open"], tail["high"], tail["low"], tail["close"])]
+        self._save()
+
+    def ticks(self, prices: dict, ts: str) -> None:
+        for symbol, price in prices.items():
+            entry = self.data.setdefault(symbol, {"candles": [], "ticks": []})
+            entry["ticks"] = (entry["ticks"] + [[ts, float(price)]])[-720:]
+        self._save()
+
+    def _save(self) -> None:
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(self.data, fh)
+        os.replace(tmp, self.path)
 
 
 def _read_news(watcher, previous: dict) -> dict:
@@ -292,6 +323,7 @@ def main(argv=None) -> None:
         p.add_argument("--symbols", help="mehrere Coins, mit Komma getrennt, z. B. BTC/USDT,ETH/USDT,SOL/USDT")
         p.add_argument("--max-leverage", type=int, default=1, help="hoechster Hebel (1 = ohne Hebel)")
         p.add_argument("--short", action="store_true", help="auch auf fallende Kurse setzen")
+        p.add_argument("--start-bots", type=int, default=1, help="Startgeld auf so viele Bots verteilen")
         p.add_argument("--timeframe", default="1h", help="Kerzenlaenge, z. B. 5m, 15m, 1h")
         p.add_argument("--csv", help="Kursdaten aus CSV (timestamp,open,high,low,close,volume)")
         p.add_argument("--llm", action="store_true", help="Claude schlaegt zusaetzliche Strategien vor")

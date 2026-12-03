@@ -39,6 +39,7 @@ class Account:
 
     def _close(self, fraction: float, price: float, fee: float, slippage: float) -> float:
         value = self._close_value(price, fee, slippage) * fraction
+        self.realized = getattr(self, "realized", 0.0) + value  # fuer die Trade-Historie
         self.units -= self.units * fraction
         self.margin -= self.margin * fraction
         if fraction >= 1.0 or abs(self.units) * price < 1e-9:
@@ -106,6 +107,7 @@ class Bot:
     death_reason: str = ""
     died_bar: int | None = None
     final_profit: float | None = None
+    trades: list[dict] = field(default_factory=list)  # Einstiege, Teilverkaeufe und Ausstiege
 
     def __post_init__(self) -> None:
         if not self.peak_equity:
@@ -135,6 +137,10 @@ class Bot:
         if self.final_profit is not None:
             return self.final_profit
         return self.account.equity(price) + self.secured + self.given - self.start_capital
+
+    @property
+    def open_trade(self) -> dict | None:
+        return self.trades[-1] if self.trades and self.trades[-1]["exit_ts"] is None else None
 
     def to_dict(self) -> dict:
         return asdict(self)

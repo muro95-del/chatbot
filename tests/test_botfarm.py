@@ -753,9 +753,11 @@ def test_claude_news_ratings_are_validated_and_fall_back(tmp_path, monkeypatch):
     monkeypatch.setattr(anthropic, "Anthropic", boom)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
     monkeypatch.setattr(news, "fetch_feeds", lambda: (news.parse_feed(RSS, "Test"), []))
-    mood = news.Watcher(str(tmp_path / "n.json"), ["BTC/USDT", "SOL/USDT"]).update()
+    news.Watcher(str(tmp_path / "n.json"), ["BTC/USDT", "SOL/USDT"]).update()
     saved = json.load(open(tmp_path / "n.json"))
-    assert mood["SOL"] < 0 and saved["errors"] == ["Claude: RuntimeError"]  # ohne Claude: Stichwoerter
+    sol = next(i for i in saved["items"] if i["title"].startswith("Solana"))
+    assert sol["coins"] == {"SOL": -1.0} and sol["method"] == "Stichwörter"  # ohne Claude: Stichwoerter
+    assert saved["errors"] == ["Claude: RuntimeError"]
 
 
 def test_bad_news_blocks_longs_and_good_news_blocks_shorts():
@@ -790,3 +792,91 @@ def test_market_analysis_reads_trend():
     assert view["BTC/USDT"]["trend"] == "aufwärts" and view["ETH/USDT"]["trend"] == "abwärts"
     assert view["BTC/USDT"]["change_24h"] > 0 > view["ETH/USDT"]["change_24h"]
     assert view["BTC/USDT"]["rsi"] > 50 > view["ETH/USDT"]["rsi"]
+
+
+# ---------------- Trade-Historie und Kursmarken
+def test_trades_record_entry_partial_sales_and_exit():
+    cfg = FarmConfig(fee=0, slippage=0, milestones=(0.5,), epoch_bars=10**9, global_stop=0.1)
+    farm = one_bot_farm(cfg)
+    bot = farm.bots[0]
+    up = np.concatenate([np.full(30, 100.0), np.linspace(100, 160, 30)])
+    run(farm, frame(up))
+    trade = bot.trades[0]
+    assert trade["entry_ts"] == "2024-01-01 00:00:00" and trade["entry_price"] == 100.0 and trade["invested"] == 100
+    assert trade["exit_ts"] is None and bot.open_trade is trade
+    assert trade["partials"] and trade["partials"][0]["reason"].startswith("Gewinn gesichert")  # Teilverkauf bei TP
+
+    farm.tick(100.0, "2024-01-03 12:00:05")  # Absturz: Stop-Loss, Bot stirbt
+    assert bot.status == "dead" and bot.open_trade is None
+    assert trade["exit_ts"] == "2024-01-03 12:00:05" and trade["exit_price"] == 100.0
+    assert trade["reason"].startswith("Bot gestorben")
+    assert trade["pnl"] == pytest.approx(bot.final_profit)  # Teilverkaeufe + Rest - Einsatz
+    assert Farm.from_dict(json.loads(json.dumps(farm.to_dict()))).bots[0].trades == bot.trades
+
+
+def test_price_levels_match_what_actually_happens():
+    cfg = FarmConfig(fee=0, slippage=0, milestones=(0.5, 1.0), epoch_bars=10**9, global_stop=0.01, max_leverage=3,
+                     funding_per_hour=0.0)
+    farm = one_bot_farm(cfg, genome=strategies.normalize({**ALWAYS_IN, "symbol": "BTC/USDT", "leverage": 3}))
+    run(farm, frame(np.full(30, 100.0)))
+    bot = farm.bots[0]
+    levels = {lv["name"]: lv["price"] for lv in farm.levels(bot)}
+    assert set(levels) == {"Take-Profit 1", "Take-Profit 2", "Stop-Loss", "Liquidation"}
+    assert levels["Take-Profit 1"] == pytest.approx(100 + 50 / 3)  # +50 % Gewinn bei 3x
+    assert levels["Stop-Loss"] == pytest.approx(90.0)  # -30 % Konto bei 3x = -10 % Kurs
+    assert levels["Liquidation"] < levels["Stop-Loss"]
+
+    farm.tick(levels["Take-Profit 1"] + 0.01, "t1")
+    assert farm.vault > 0 and bot.milestone_idx == 1  # TP1 hat ausgeloest
+    stop = next(lv["price"] for lv in farm.levels(bot) if lv["name"] == "Stop-Loss")
+    assert stop > levels["Stop-Loss"]  # Stop-Loss zieht mit
+    farm.tick(stop + 0.05, "t2")
+    assert bot.alive
+    farm.tick(stop - 0.05, "t3")
+    assert not bot.alive and "Verlust" in bot.death_reason
+
+
+def test_short_levels_and_liquidation_are_recorded():
+    cfg = FarmConfig(fee=0, slippage=0, epoch_bars=10**9, global_stop=0.01, max_leverage=5, allow_short=True,
+                     kill_drawdown=0.99)
+    genome = strategies.normalize({**ALWAYS_IN, "symbol": "BTC/USDT", "leverage": 5, "side": "short"})
+    farm = one_bot_farm(cfg, genome=genome)
+    run(farm, frame(np.full(30, 100.0)))
+    bot = farm.bots[0]
+    liq = next(lv["price"] for lv in farm.levels(bot) if lv["name"] == "Liquidation")
+    assert 119 < liq < 120.5
+    farm.tick(liq + 0.1, "t")
+    assert bot.trades[-1]["reason"] == "Liquidation (Hebel)" and bot.trades[-1]["pnl"] == pytest.approx(-100)
+
+
+def test_farm_can_start_with_several_bots_on_different_coins():
+    symbols = ("BTC/USDT", "ETH/USDT", "SOL/USDT")
+    cfg = FarmConfig(seed=2, symbols=symbols, start_bots=3)
+    frames = data.synthetic_frames(symbols, 2600, seed=2)
+    farm = Farm.start(cfg, frames, 1399)
+    assert 1 <= len(farm.bots) <= 3
+    assert sum(b.start_capital for b in farm.bots) == pytest.approx(100.0)
+    qualified = {g["symbol"] for g, _ in Farm(cfg)._rank(None, frames, 1399, cfg.start_candidates)}
+    coins = {farm.symbol_of(b) for b in farm.bots}
+    assert len(coins) == min(3, len(qualified))  # verschiedene Coins, soweit welche den Backtest bestehen
+
+
+def test_empty_farm_retries_soon_and_start_bots_enter_at_once():
+    cfg = FarmConfig(seed=4, retry_bars=5, epoch_bars=10**9)
+    flat = frame(np.full(1500, 100.0))  # nichts handelbar: kein Kandidat besteht
+    farm = Farm.start(cfg, flat, 1399)
+    assert not farm.bots and farm.treasury == 100 and "5 Kerzen" in farm.events[-1]["message"]
+    rising = trending(1500, seed=2, drift=0.002)
+    tried = []
+    farm._rank = lambda parent, frames, i, count=None: tried.append(i) or []
+    for i in range(1400, 1411):
+        farm.step(rising, i)
+    assert len(tried) == 2  # alle 5 Kerzen ein neuer Versuch, nicht erst nach einer Woche
+
+    up = trending(2600, seed=2, drift=0.002)
+    started = Farm.start(FarmConfig(seed=2), up, 1399)
+    bot = started.bots[0]
+    signal_now = started._signal(bot, up)[1399]
+    assert bool(bot.account.units) == bool(signal_now >= 0.5)
+    if bot.account.units:
+        assert bot.open_trade["entry_ts"] == str(up["timestamp"].iloc[1399])

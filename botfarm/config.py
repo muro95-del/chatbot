@@ -8,7 +8,8 @@ from dataclasses import asdict, dataclass, field
 @dataclass
 class FarmConfig:
     # --- Kapital ---------------------------------------------------------
-    start_capital: float = 100.0  # Startgeld des ersten Bots. Es kommt nie Geld von aussen dazu.
+    start_capital: float = 100.0  # Startgeld der Farm. Es kommt nie Geld von aussen dazu.
+    start_bots: int = 1  # auf so viele Start-Bots wird das Startgeld verteilt
 
     # --- Maerkte und Hebel ----------------------------------------------
     symbols: tuple[str, ...] = ("BTC/USDT",)  # auf diesen Coins darf gehandelt werden
@@ -40,6 +41,7 @@ class FarmConfig:
 
     # --- Leben und Sterben -----------------------------------------------
     epoch_bars: int = 168  # alle 168 Kerzen (1 Woche bei 1h) wird Bilanz gezogen
+    retry_bars: int = 12  # ohne lebenden Bot: so oft wird erneut nach einer Strategie gesucht
     kill_drawdown: float = 0.30  # -30 % vom eigenen Hoechststand: Bot stirbt
     max_unprofitable_epochs: int = 4  # so lange ohne Gewinn: Bot stirbt
 
@@ -48,6 +50,7 @@ class FarmConfig:
     spawn_min_profit: float = 0.15  # Bot braucht +15 % Gewinn im Konto, um ein Kind zu bekommen
     spawn_fraction: float = 0.5  # Anteil des Gewinns, der an das Kind geht
     min_child_capital: float = 10.0
+    start_candidates: int = 200  # beim Start und ohne lebenden Bot wird breiter gesucht
     candidates: int = 24  # so viele Strategie-Varianten werden pro Kind getestet
     backtest_bars: int = 1000  # Laenge des Backtests fuer Kandidaten
     backtest_max_drawdown: float = 0.25

@@ -10,6 +10,8 @@ set SYMBOLS=BTC/USDT,ETH/USDT,SOL/USDT,XRP/USDT,BNB/USDT,DOGE/USDT
 rem Hebel und Short gelten nur fuer SPIELGELD. Mit echtem Geld handelt der Bot ohne Hebel.
 set MAX_LEVERAGE=3
 set SHORT=--short
+rem Auf so viele Start-Bots wird das Startgeld verteilt
+set START_BOTS=3
 rem Kerzenlaenge: 5m, 15m oder 1h. Kuerzer = mehr Trades, aber auch mehr Gebuehren.
 set TIMEFRAME=15m
 rem =======================================================
@@ -80,7 +82,7 @@ echo.
 echo Bot laeuft. Das Dashboard oeffnet sich gleich im Browser.
 echo Dieses Fenster offen lassen. Beenden: Fenster schliessen oder Strg+C.
 echo.
-py -3.14 -m botfarm live --exchange bitget --symbols "%SYMBOLS%" --timeframe %TIMEFRAME% --capital %CAPITAL% --uta --dashboard %EXTRA%
+py -3.14 -m botfarm live --exchange bitget --symbols "%SYMBOLS%" --timeframe %TIMEFRAME% --capital %CAPITAL% --start-bots %START_BOTS% --uta --dashboard %EXTRA%
 echo.
 echo Der Bot wurde beendet.
 pause
@@ -93,7 +95,7 @@ echo.
 echo Bot laeuft mit SPIELGELD (%CAPITAL% USDT, erfunden). Das Dashboard oeffnet sich gleich im Browser.
 echo Dieses Fenster offen lassen. Beenden: Fenster schliessen oder Strg+C.
 echo.
-py -3.14 -m botfarm paper --exchange bitget --symbols "%SYMBOLS%" --timeframe %TIMEFRAME% --capital %CAPITAL% --max-leverage %MAX_LEVERAGE% %SHORT% --dashboard
+py -3.14 -m botfarm paper --exchange bitget --symbols "%SYMBOLS%" --timeframe %TIMEFRAME% --capital %CAPITAL% --max-leverage %MAX_LEVERAGE% %SHORT% --start-bots %START_BOTS% --dashboard
 echo.
 echo Der Bot wurde beendet.
 pause

@@ -25,7 +25,9 @@ def connect(exchange: str, uta: bool = False):
     key, secret = os.environ.get(KEY_ENV), os.environ.get(SECRET_ENV)
     if not key or not secret:
         raise SystemExit(f"Bitte {KEY_ENV} und {SECRET_ENV} als Umgebungsvariablen setzen.")
-    ex = getattr(ccxt, exchange)({"apiKey": key, "secret": secret, "enableRateLimit": True})
+    from .data import make_exchange
+
+    ex = make_exchange(exchange, {"apiKey": key, "secret": secret})
     if ex.requiredCredentials.get("password"):
         ex.password = os.environ.get(PASSPHRASE_ENV)
         if not ex.password:

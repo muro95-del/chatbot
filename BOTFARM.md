@@ -151,6 +151,24 @@ die Nachrichten ab. Ob diese Regel den Gewinn verbessert, ist nicht belegt.
 Das Dashboard zeigt dazu den Gewinn je Bot als Diagramm, eine Markttabelle (Kurs, 24 Stunden,
 Trend, RSI, Schwankung, Nachrichten-Stimmung) und die bewerteten Nachrichten.
 
+## Positionen, Trades und Kursmarken im Dashboard
+
+- **Offene Positionen:** je Bot Coin, Richtung und Hebel, Einstiegszeit und -kurs, aktueller Kurs,
+  Einsatz, offenes Ergebnis und die Kursmarken.
+- **Kursmarken:** Take-Profit 1 und 2 (dort wird ein Teil des Gewinns gesichert, der Rest läuft
+  weiter), Gewinn-Sicherung (wenn der Gewinn 30 % vom Höchststand zurückfällt), Stop-Loss (dort
+  verkauft der Bot alles und stirbt; zieht mit dem Höchststand nach) und bei Hebel die
+  Liquidation. Den normalen Ausstieg bestimmt das Signal der Strategie; dafür gibt es keinen
+  festen Kurs.
+- **Chart je Bot:** Kerzen und Live-Kurs des Coins, die Kursmarken als Linien, Einstiege (▲),
+  Teilverkäufe (◆) und Ausstiege (▼).
+- **Trades:** alle Einstiege und Ausstiege mit Zeit, Kurs, Teilverkäufen, Ergebnis und Grund.
+
+`--start-bots 3` verteilt das Startgeld auf mehrere Start-Bots, möglichst auf verschiedenen
+Coins. Beim Start und solange kein Bot lebt, werden 200 Strategie-Kandidaten verglichen; ohne
+lebenden Bot wird alle 12 Kerzen neu gesucht. Ein Start-Bot steigt sofort ein, wenn sein Signal
+schon dafür spricht.
+
 ## Echtzeit
 
 Im Dauerbetrieb (`paper` und `live`) fragt der Bot alle 10 Sekunden den aktuellen Kurs ab

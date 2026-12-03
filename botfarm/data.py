@@ -8,6 +8,20 @@ import pandas as pd
 COLUMNS = ["timestamp", "open", "high", "low", "close", "volume"]
 
 
+def make_exchange(name: str, config: dict | None = None):
+    """ccxt-Boerse anlegen. Ein gesetzter HTTPS-Proxy (z. B. im Firmennetz) wird mitbenutzt;
+    ccxt liest ihn sonst nicht von selbst."""
+    import os
+
+    import ccxt
+
+    config = {"enableRateLimit": True, **(config or {})}
+    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    if proxy:
+        config["httpsProxy"] = proxy
+    return getattr(ccxt, name)(config)
+
+
 def synthetic(bars: int = 6000, seed: int = 1, start_price: float = 100.0) -> pd.DataFrame:
     """Kuenstlicher Kursverlauf mit wechselnden Marktphasen. Nur zum Testen."""
     rng = np.random.default_rng(seed)
@@ -48,9 +62,7 @@ def from_exchange(exchange: str, symbol: str, timeframe: str = "1h", bars: int =
 
     Die letzte, noch laufende Kerze wird weggelassen.
     """
-    import ccxt
-
-    ex = getattr(ccxt, exchange)({"enableRateLimit": True})
+    ex = make_exchange(exchange)
     step = ex.parse_timeframe(timeframe) * 1000
     since = ex.milliseconds() - (bars + 1) * step
     rows: list[list] = []
@@ -100,10 +112,8 @@ _tickers: dict = {}
 
 def last_prices(exchange: str, symbols) -> dict:
     """Aktuelle Kurse (oeffentlich, ohne Schluessel)."""
-    import ccxt
-
     if exchange not in _tickers:
-        _tickers[exchange] = getattr(ccxt, exchange)({"enableRateLimit": True})
+        _tickers[exchange] = make_exchange(exchange)
     tickers = _tickers[exchange].fetch_tickers(list(symbols))
     return {s: float(t["last"]) for s, t in tickers.items() if s in symbols and t.get("last")}
 

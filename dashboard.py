@@ -6,6 +6,7 @@ import json
 import os
 
 import altair as alt
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -16,6 +17,8 @@ from botfarm.farm import WARMUP
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 LIVE_FILE = os.path.join(STATE_DIR, "live.json")
 NEWS_FILE = os.path.join(STATE_DIR, "news.json")
+CHART_FILE = os.path.join(STATE_DIR, "chart.json")
+LEVEL_COLORS = {"tp": "#0ca30c", "trail": "#c98500", "sl": "#ec835a", "liq": "#d03b3b"}
 BLUE, ORANGE = "#2a78d6", "#eb6834"
 STATUS = {"active": "🟢 aktiv", "probation": "🟡 Probezeit", "dead": "⚫ gestorben"}
 EVENT = {"news": "📰 Nachricht", "birth": "🐣 Geburt", "activate": "✅ Start", "secure": "🔒 Sicherung", "death": "💀 Tod",
@@ -29,7 +32,7 @@ def demo_state(seed: int, capital: float) -> dict:
     symbols = ("BTC/USDT", "ETH/USDT", "SOL/USDT")
     frames = data.synthetic_frames(symbols, 8000, seed=seed)
     first = WARMUP + 1000
-    config = FarmConfig(start_capital=capital, seed=seed, symbols=symbols, max_leverage=3, allow_short=True)
+    config = FarmConfig(start_capital=capital, seed=seed, symbols=symbols, max_leverage=3, allow_short=True, start_bots=3)
     farm = Farm.start(config, frames, first - 1)
     for i in range(first, 8000):
         farm.step(frames, i)
@@ -69,6 +72,159 @@ def render_news(farm: Farm) -> None:
                f"stärker als {farm.config.news_block:.1f} gegen seine Richtung steht. Zeiten in UTC.")
 
 
+def _side(trade: dict) -> str:
+    text = "Short" if trade["side"] == "short" else "Long"
+    return text + (f" {trade['leverage']}x" if trade["leverage"] > 1 else "")
+
+
+def _price(value) -> str:
+    return "–" if value is None else f"{value:,.6g}"
+
+
+def _when(ts) -> str:
+    return pd.to_datetime(ts).strftime("%d.%m. %H:%M:%S") if ts else "–"
+
+
+def render_positions(farm: Farm) -> None:
+    st.subheader("Offene Positionen")
+    rows = []
+    for b in farm.alive:
+        trade = b.open_trade
+        if not trade:
+            continue
+        price = farm.price_of(b)
+        acct = b.shadow if b.status == "probation" else b.account
+        value = max(acct.margin + acct.units * (price - acct.entry), 0.0)
+        pnl = value + trade["proceeds"] - trade["invested"]
+        levels = {lv["name"]: _price(lv["price"]) for lv in farm.levels(b)}
+        rows.append({
+            "Bot": b.id, "Coin": trade["symbol"].split("/")[0],
+            "Richtung": _side(trade) + (" (Spielgeld)" if trade["paper"] else ""),
+            "Eingestiegen": _when(trade["entry_ts"]), "Einstieg": trade["entry_price"], "Aktuell": price,
+            "Einsatz": trade["invested"], "Ergebnis": pnl, "Ergebnis %": pnl / trade["invested"] * 100,
+            "Take-Profit 1": levels.get("Take-Profit 1", "–"), "Take-Profit 2": levels.get("Take-Profit 2", "–"),
+            "Gewinn-Sicherung": levels.get("Gewinn-Sicherung", "–"), "Stop-Loss": levels.get("Stop-Loss", "–"),
+            "Liquidation": levels.get("Liquidation", "–"), "Teilverkäufe": len(trade["partials"]),
+        })
+    waiting = [b for b in farm.alive if not b.open_trade]
+    if not rows:
+        st.write("Gerade ist kein Bot investiert. Alle warten auf ein Einstiegssignal.")
+    else:
+        price = st.column_config.NumberColumn(format="%.6g")
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config={
+            **{k: price for k in ("Einstieg", "Aktuell")},
+            "Einsatz": st.column_config.NumberColumn(format="%.2f"),
+            "Ergebnis": st.column_config.NumberColumn(format="%+.2f"),
+            "Ergebnis %": st.column_config.NumberColumn(format="%+.2f %%"),
+        })
+    if waiting:
+        st.caption("Ohne Position, warten auf ein Signal: " + ", ".join(
+            f"Bot {b.id} ({farm.symbol_of(b).split('/')[0]})" for b in waiting))
+    st.caption("Take-Profit: Dort wird ein Teil des Gewinns gesichert, der Rest läuft weiter. Stop-Loss: Dort "
+               "verkauft der Bot alles und stirbt; die Marke zieht mit dem Höchststand nach. Den eigentlichen "
+               "Ausstieg bestimmt sonst das Signal der Strategie. Zeiten in UTC.")
+
+
+def render_chart(farm: Farm) -> None:
+    if not os.path.exists(CHART_FILE) or not farm.bots:
+        return
+    with open(CHART_FILE) as fh:
+        chart = json.load(fh)
+    st.subheader("Chart je Bot")
+    bots = sorted(farm.bots, key=lambda b: (not b.alive, b.open_trade is None, b.id))
+    labels = {f"Bot {b.id} · {farm.symbol_of(b)} · " + ("investiert" if b.open_trade else "wartet" if b.alive else "tot"): b
+              for b in bots}
+    bot = labels[st.selectbox("Bot auswählen", list(labels), key="chart_bot")]
+    data = chart.get(farm.symbol_of(bot))
+    if not data or not data.get("candles"):
+        st.write("Für diesen Coin liegen noch keine Kurse vor.")
+        return
+    candles = pd.DataFrame(data["candles"][-60:], columns=["Zeit", "Open", "High", "Low", "Close"])
+    candles["Zeit"] = pd.to_datetime(candles["Zeit"])
+    ticks = pd.DataFrame(data.get("ticks") or [], columns=["Zeit", "Kurs"])
+    ticks["Zeit"] = pd.to_datetime(ticks["Zeit"])
+    ticks = ticks[ticks["Zeit"] >= candles["Zeit"].iloc[-1]]
+    start = candles["Zeit"].iloc[0]
+
+    layers = []
+    wick = alt.Chart(candles).mark_rule(color="#8a8a86").encode(
+        x=alt.X("Zeit:T", title=None), y=alt.Y("Low:Q", title=None, scale=alt.Scale(zero=False)), y2="High:Q")
+    body = alt.Chart(candles).mark_bar(size=5).encode(
+        x="Zeit:T", y="Open:Q", y2="Close:Q",
+        color=alt.condition("datum.Close >= datum.Open", alt.value(BLUE), alt.value(ORANGE)),
+        tooltip=[alt.Tooltip("Zeit:T", format="%d.%m. %H:%M"), alt.Tooltip("Open:Q", format=".6g"),
+                 alt.Tooltip("High:Q", format=".6g"), alt.Tooltip("Low:Q", format=".6g"),
+                 alt.Tooltip("Close:Q", format=".6g")])
+    layers += [wick, body]
+    if len(ticks):
+        layers.append(alt.Chart(ticks).mark_line(color=BLUE, strokeWidth=2).encode(
+            x="Zeit:T", y="Kurs:Q", tooltip=[alt.Tooltip("Zeit:T", format="%H:%M:%S"), alt.Tooltip("Kurs:Q", format=".6g")]))
+
+    lo = min(candles["Low"].min(), ticks["Kurs"].min() if len(ticks) else np.inf)
+    hi = max(candles["High"].max(), ticks["Kurs"].max() if len(ticks) else -np.inf)
+    pad = (hi - lo) * 0.6 or hi * 0.01
+    all_levels = farm.levels(bot)
+    near = [lv for lv in all_levels if lo - pad <= lv["price"] <= hi + pad]
+    far = [lv for lv in all_levels if lv not in near]
+    domain = [min([lo] + [lv["price"] for lv in near]) * 0.999, max([hi] + [lv["price"] for lv in near]) * 1.001]
+    layers[0] = layers[0].encode(y=alt.Y("Low:Q", title=None, scale=alt.Scale(domain=domain, clamp=True)))
+    levels = pd.DataFrame(near)
+    if len(levels):
+        levels["Farbe"] = levels["kind"].map(LEVEL_COLORS)
+        rule = alt.Chart(levels).mark_rule(strokeDash=[6, 4], strokeWidth=2).encode(
+            y="price:Q", color=alt.Color("Farbe:N", scale=None),
+            tooltip=["name:N", alt.Tooltip("price:Q", format=".6g"), "note:N"])
+        text = alt.Chart(levels).mark_text(align="left", dx=4, dy=-7, fontWeight="bold").encode(
+            x=alt.value(0), y="price:Q", text="name:N", color=alt.Color("Farbe:N", scale=None))
+        layers += [rule, text]
+
+    marks = []
+    for t in bot.trades:
+        if pd.to_datetime(t["entry_ts"]) >= start:
+            marks.append({"Zeit": t["entry_ts"], "Kurs": t["entry_price"], "Art": "Einstieg " + _side(t), "Form": "triangle-up"})
+        for part in t["partials"]:
+            if pd.to_datetime(part["ts"]) >= start:
+                marks.append({"Zeit": part["ts"], "Kurs": part["price"], "Art": "Teilverkauf: " + part["reason"], "Form": "diamond"})
+        if t["exit_ts"] and pd.to_datetime(t["exit_ts"]) >= start:
+            marks.append({"Zeit": t["exit_ts"], "Kurs": t["exit_price"],
+                          "Art": f"Ausstieg ({t['pnl']:+.2f}): {t['reason']}", "Form": "triangle-down"})
+    if marks:
+        marks = pd.DataFrame(marks)
+        marks["Zeit"] = pd.to_datetime(marks["Zeit"])
+        layers.append(alt.Chart(marks).mark_point(size=160, filled=True, color="#0b0b0b", stroke="white", strokeWidth=2).encode(
+            x="Zeit:T", y="Kurs:Q", shape=alt.Shape("Form:N", scale=None),
+            tooltip=[alt.Tooltip("Zeit:T", format="%d.%m. %H:%M:%S"), alt.Tooltip("Kurs:Q", format=".6g"), "Art:N"]))
+    st.altair_chart(alt.layer(*layers).properties(height=420), width="stretch")
+    if far:
+        st.caption("Außerhalb des Bildausschnitts: " + " · ".join(f"{lv['name']} bei {_price(lv['price'])}" for lv in far))
+    st.caption(f"{strategies.describe(bot.genome)} · ▲ Einstieg · ◆ Teilverkauf (Gewinn gesichert) · ▼ Ausstieg · "
+               "gestrichelt: Take-Profit (grün), Gewinn-Sicherung (gelb), Stop-Loss (orange), Liquidation (rot). "
+               "Kerzen und Live-Kurs in UTC.")
+
+
+def render_trades(farm: Farm) -> None:
+    st.subheader("Trades")
+    rows = []
+    for b in farm.bots:
+        for t in b.trades:
+            rows.append({
+                "Bot": b.id, "Coin": t["symbol"].split("/")[0],
+                "Richtung": _side(t) + (" (Spielgeld)" if t["paper"] else ""),
+                "Eingestiegen": _when(t["entry_ts"]), "Einstieg": t["entry_price"],
+                "Teilverkäufe": " · ".join(f"{_when(p['ts'])} zu {p['price']:.6g}" for p in t["partials"]) or "–",
+                "Ausgestiegen": _when(t["exit_ts"]) if t["exit_ts"] else "läuft noch",
+                "Ausstieg": _price(t["exit_price"]), "Ergebnis": "–" if t["pnl"] is None else f"{t['pnl']:+.2f}",
+                "Grund": t["reason"] or "–",
+                "_sort": t["exit_ts"] or "9999",
+            })
+    if not rows:
+        st.write("Noch keine Trades.")
+        return
+    table = pd.DataFrame(rows).sort_values(["_sort", "Eingestiegen"], ascending=False).drop(columns="_sort")
+    price = st.column_config.NumberColumn(format="%.6g")
+    st.dataframe(table, hide_index=True, width="stretch", column_config={"Einstieg": price})
+
+
 def render(farm: Farm, demo: bool, real: dict | None = None) -> None:
     start = farm.config.start_capital
     total = farm.total_wealth()
@@ -79,7 +235,7 @@ def render(farm: Farm, demo: bool, real: dict | None = None) -> None:
     if farm.halted:
         st.error(f"Farm angehalten: {farm.halted}")
     if not demo:
-        kurse = " · ".join(f"{sym.split('/')[0]} **{p:,.4g}**" for sym, p in farm.prices.items())
+        kurse = " · ".join(f"{sym.split('/')[0]} **{_price(p)}**" for sym, p in farm.prices.items())
         st.caption(f"Kurse: {kurse} · zuletzt aktualisiert: {getattr(farm, 'tick_ts', None) or farm.last_ts}")
     st.caption(f"Letzte Kerze: {farm.last_ts} · {farm.bar_count} Kerzen verarbeitet"
                + ("" if real else " · nur Spielgeld"))
@@ -118,6 +274,11 @@ def render(farm: Farm, demo: bool, real: dict | None = None) -> None:
     cols[2].metric("In Bots", f"{in_bots:,.2f}")
     cols[3].metric("Freie Reserve", f"{farm.treasury:,.2f}")
     cols[4].metric("Bots am Leben", len(farm.alive), f"{len(farm.bots) - len(farm.alive)} gestorben", delta_color="off", delta_arrow="off")
+
+    render_positions(farm)
+    if not demo:
+        render_chart(farm)
+    render_trades(farm)
 
     st.subheader("Vermögen im Zeitverlauf")
     log = farm.wealth_log + [{"ts": farm.last_ts, "total": total, "vault": farm.vault}]
@@ -250,7 +411,7 @@ if source == "Demo-Simulation":
     render(Farm.from_dict(demo_state(int(seed), float(capital))), demo=True)
 elif not has_state:
     st.warning("Es läuft noch keine Farm. Starte sie in einem Terminal und lade dann neu:")
-    st.code("python -m botfarm paper --exchange bitget --symbol BTC/USDT --capital 100", language="bash")
+    st.code("python -m botfarm paper --exchange bitget --symbols BTC/USDT,ETH/USDT,SOL/USDT --capital 100 --start-bots 3", language="bash")
 else:
     @st.fragment(run_every=5 if auto else None)
     def live() -> None:
