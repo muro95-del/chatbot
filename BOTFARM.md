@@ -10,7 +10,7 @@ gegen eine nachgebaute Börse getestet, noch nie gegen eine echte.
 
 ## Windows: Bot-Farm per Doppelklick
 
-Doppelklick auf **`Bot-Farm öffnen.bat`**. Das öffnet die Steuerzentrale im Browser
+Doppelklick auf **`Bot-Farm.bat`**. Das öffnet die Steuerzentrale im Browser
 (http://localhost:8501). Dort:
 
 - **Betriebsart** wählen: 🎮 Spielgeld (echte Kurse, erfundenes Geld), 🧪 Probelauf (Bitget-Konto,
