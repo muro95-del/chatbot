@@ -55,7 +55,7 @@ def render_news(farm: Farm) -> None:
     if feed["method"] != "Claude":
         st.caption("Ohne ANTHROPIC_API_KEY werden nur Stichwörter gezählt. Das ist grob und erkennt keinen Zusammenhang.")
     rows = [
-        {"Zeit": pd.to_datetime(item["published"], unit="s").strftime("%d.%m. %H:%M"),
+        {"Zeit": _local(pd.to_datetime(item["published"], unit="s")).strftime("%d.%m. %H:%M"),
          "Quelle": item["source"],
          "Nachricht": item["title"],
          "Wirkung": ", ".join(f"{c} {v:+.1f}" for c, v in (item.get("coins") or {}).items()) or "–",
@@ -69,7 +69,7 @@ def render_news(farm: Farm) -> None:
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config={
         "Wichtigkeit": st.column_config.ProgressColumn(min_value=0.0, max_value=1.0, format="%.1f")})
     st.caption(f"Ein Bot steigt nicht ein und schließt seine Position, wenn die Stimmung für seinen Coin "
-               f"stärker als {farm.config.news_block:.1f} gegen seine Richtung steht. Zeiten in UTC.")
+               f"stärker als {farm.config.news_block:.1f} gegen seine Richtung steht. Zeiten in deutscher Zeit.")
 
 
 def _side(trade: dict) -> str:
@@ -81,8 +81,19 @@ def _price(value) -> str:
     return "–" if value is None else f"{value:,.6g}"
 
 
+TZ = "Europe/Berlin"  # der Bot rechnet in UTC, angezeigt wird deutsche Zeit
+
+
+def _local(values):
+    """UTC-Zeit(en) in deutsche Zeit umrechnen (ohne Zeitzonen-Angabe, fuer Tabellen und Diagramme)."""
+    ts = pd.to_datetime(values)
+    if isinstance(ts, pd.Timestamp):
+        return ts.tz_localize("UTC").tz_convert(TZ).tz_localize(None)
+    return ts.dt.tz_localize("UTC").dt.tz_convert(TZ).dt.tz_localize(None)
+
+
 def _when(ts) -> str:
-    return pd.to_datetime(ts).strftime("%d.%m. %H:%M:%S") if ts else "–"
+    return _local(ts).strftime("%d.%m. %H:%M:%S") if ts else "–"
 
 
 def render_positions(farm: Farm) -> None:
@@ -122,7 +133,7 @@ def render_positions(farm: Farm) -> None:
             f"Bot {b.id} ({farm.symbol_of(b).split('/')[0]})" for b in waiting))
     st.caption("Take-Profit: Dort wird ein Teil des Gewinns gesichert, der Rest läuft weiter. Stop-Loss: Dort "
                "verkauft der Bot alles und stirbt; die Marke zieht mit dem Höchststand nach. Den eigentlichen "
-               "Ausstieg bestimmt sonst das Signal der Strategie. Zeiten in UTC.")
+               "Ausstieg bestimmt sonst das Signal der Strategie. Zeiten in deutscher Zeit.")
 
 
 def render_chart(farm: Farm) -> None:
@@ -140,9 +151,9 @@ def render_chart(farm: Farm) -> None:
         st.write("Für diesen Coin liegen noch keine Kurse vor.")
         return
     candles = pd.DataFrame(data["candles"][-60:], columns=["Zeit", "Open", "High", "Low", "Close"])
-    candles["Zeit"] = pd.to_datetime(candles["Zeit"])
+    candles["Zeit"] = _local(candles["Zeit"])
     ticks = pd.DataFrame(data.get("ticks") or [], columns=["Zeit", "Kurs"])
-    ticks["Zeit"] = pd.to_datetime(ticks["Zeit"])
+    ticks["Zeit"] = _local(ticks["Zeit"])
     ticks = ticks[ticks["Zeit"] >= candles["Zeit"].iloc[-1]]
     start = candles["Zeit"].iloc[0]
 
@@ -180,17 +191,17 @@ def render_chart(farm: Farm) -> None:
 
     marks = []
     for t in bot.trades:
-        if pd.to_datetime(t["entry_ts"]) >= start:
+        if _local(t["entry_ts"]) >= start:
             marks.append({"Zeit": t["entry_ts"], "Kurs": t["entry_price"], "Art": "Einstieg " + _side(t), "Form": "triangle-up"})
         for part in t["partials"]:
-            if pd.to_datetime(part["ts"]) >= start:
+            if _local(part["ts"]) >= start:
                 marks.append({"Zeit": part["ts"], "Kurs": part["price"], "Art": "Teilverkauf: " + part["reason"], "Form": "diamond"})
-        if t["exit_ts"] and pd.to_datetime(t["exit_ts"]) >= start:
+        if t["exit_ts"] and _local(t["exit_ts"]) >= start:
             marks.append({"Zeit": t["exit_ts"], "Kurs": t["exit_price"],
                           "Art": f"Ausstieg ({t['pnl']:+.2f}): {t['reason']}", "Form": "triangle-down"})
     if marks:
         marks = pd.DataFrame(marks)
-        marks["Zeit"] = pd.to_datetime(marks["Zeit"])
+        marks["Zeit"] = _local(marks["Zeit"])
         layers.append(alt.Chart(marks).mark_point(size=160, filled=True, color="#0b0b0b", stroke="white", strokeWidth=2).encode(
             x="Zeit:T", y="Kurs:Q", shape=alt.Shape("Form:N", scale=None),
             tooltip=[alt.Tooltip("Zeit:T", format="%d.%m. %H:%M:%S"), alt.Tooltip("Kurs:Q", format=".6g"), "Art:N"]))
@@ -199,7 +210,7 @@ def render_chart(farm: Farm) -> None:
         st.caption("Außerhalb des Bildausschnitts: " + " · ".join(f"{lv['name']} bei {_price(lv['price'])}" for lv in far))
     st.caption(f"{strategies.describe(bot.genome)} · ▲ Einstieg · ◆ Teilverkauf (Gewinn gesichert) · ▼ Ausstieg · "
                "gestrichelt: Take-Profit (grün), Gewinn-Sicherung (gelb), Stop-Loss (orange), Liquidation (rot). "
-               "Kerzen und Live-Kurs in UTC.")
+               "Zeiten in deutscher Zeit.")
 
 
 def render_trades(farm: Farm) -> None:
@@ -236,8 +247,8 @@ def render(farm: Farm, demo: bool, real: dict | None = None) -> None:
         st.error(f"Farm angehalten: {farm.halted}")
     if not demo:
         kurse = " · ".join(f"{sym.split('/')[0]} **{_price(p)}**" for sym, p in farm.prices.items())
-        st.caption(f"Kurse: {kurse} · zuletzt aktualisiert: {getattr(farm, 'tick_ts', None) or farm.last_ts}")
-    st.caption(f"Letzte Kerze: {farm.last_ts} · {farm.bar_count} Kerzen verarbeitet"
+        st.caption(f"Kurse: {kurse} · zuletzt aktualisiert: {_when(getattr(farm, 'tick_ts', None) or farm.last_ts)}")
+    st.caption(f"Letzte Kerze: {_when(farm.last_ts) if not demo else farm.last_ts} · {farm.bar_count} Kerzen verarbeitet"
                + ("" if real else " · nur Spielgeld"))
 
     if real and real.get("account"):
@@ -286,7 +297,7 @@ def render(farm: Farm, demo: bool, real: dict | None = None) -> None:
     if len(history) < 2:
         st.write("Noch zu wenig Verlauf. Der erste Punkt kommt nach einer Woche Laufzeit.")
     else:
-        history["Zeit"] = pd.to_datetime(history["ts"])
+        history["Zeit"] = _local(history["ts"])
         long = history.rename(columns={"total": "Gesamtvermögen", "vault": "Gesichert"}).melt(
             "Zeit", ["Gesamtvermögen", "Gesichert"], "Reihe", "Betrag")
         chart = (
@@ -386,7 +397,7 @@ def render(farm: Farm, demo: bool, real: dict | None = None) -> None:
 
     st.subheader("Letzte Ereignisse")
     events = [
-        {"Zeit": e["ts"], "Art": EVENT.get(e["type"], e["type"]), "Bot": str(e["bot"]) if e["bot"] else "–", "Was ist passiert": e["message"]}
+        {"Zeit": _when(e["ts"]), "Art": EVENT.get(e["type"], e["type"]), "Bot": str(e["bot"]) if e["bot"] else "–", "Was ist passiert": e["message"]}
         for e in reversed(farm.events[-40:])
     ]
     if events:
