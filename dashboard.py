@@ -18,10 +18,11 @@ STATE_FILE = os.path.join(STATE_DIR, "state.json")
 LIVE_FILE = os.path.join(STATE_DIR, "live.json")
 NEWS_FILE = os.path.join(STATE_DIR, "news.json")
 CHART_FILE = os.path.join(STATE_DIR, "chart.json")
-LEVEL_COLORS = {"tp": "#0ca30c", "trail": "#c98500", "sl": "#ec835a", "liq": "#d03b3b"}
+LEVEL_COLORS = {"tp": "#0ca30c", "secure": "#199e70", "trail": "#c98500", "sl": "#ec835a", "botstop": "#a0522d",
+                "liq": "#d03b3b"}
 BLUE, ORANGE = "#2a78d6", "#eb6834"
 STATUS = {"active": "🟢 aktiv", "probation": "🟡 Probezeit", "dead": "⚫ gestorben"}
-EVENT = {"news": "📰 Nachricht", "birth": "🐣 Geburt", "activate": "✅ Start", "secure": "🔒 Sicherung", "death": "💀 Tod",
+EVENT = {"stop": "🛑 Stop-Loss", "tp": "🎯 Take-Profit", "news": "📰 Nachricht", "birth": "🐣 Geburt", "activate": "✅ Start", "secure": "🔒 Sicherung", "death": "💀 Tod",
          "halt": "⛔ Halt", "wait": "⏳ Warten", "llm_error": "⚠️ Claude"}
 
 st.set_page_config(page_title="Bot-Farm", page_icon="🤖", layout="wide")
@@ -113,8 +114,10 @@ def render_positions(farm: Farm) -> None:
             "Richtung": _side(trade) + (" (Spielgeld)" if trade["paper"] else ""),
             "Eingestiegen": _when(trade["entry_ts"]), "Einstieg": trade["entry_price"], "Aktuell": price,
             "Einsatz": trade["invested"], "Ergebnis": pnl, "Ergebnis %": pnl / trade["invested"] * 100,
-            "Take-Profit 1": levels.get("Take-Profit 1", "–"), "Take-Profit 2": levels.get("Take-Profit 2", "–"),
-            "Gewinn-Sicherung": levels.get("Gewinn-Sicherung", "–"), "Stop-Loss": levels.get("Stop-Loss", "–"),
+            "Stop-Loss": levels.get("Stop-Loss", "–"),
+            "Take-Profit 1": levels.get("Take-Profit 1", "✓" if trade.get("tp_done") else "–"),
+            "Take-Profit 2": levels.get("Take-Profit 2", "–"),
+            "Gewinn-Stufe": levels.get("Gewinn-Stufe", "–"), "Bot-Stopp": levels.get("Bot-Stopp", "–"),
             "Liquidation": levels.get("Liquidation", "–"), "Teilverkäufe": len(trade["partials"]),
         })
     waiting = [b for b in farm.alive if not b.open_trade]
@@ -131,9 +134,11 @@ def render_positions(farm: Farm) -> None:
     if waiting:
         st.caption("Ohne Position, warten auf ein Signal: " + ", ".join(
             f"Bot {b.id} ({farm.symbol_of(b).split('/')[0]})" for b in waiting))
-    st.caption("Take-Profit: Dort wird ein Teil des Gewinns gesichert, der Rest läuft weiter. Stop-Loss: Dort "
-               "verkauft der Bot alles und stirbt; die Marke zieht mit dem Höchststand nach. Den eigentlichen "
-               "Ausstieg bestimmt sonst das Signal der Strategie. Zeiten in deutscher Zeit.")
+    st.caption("Stop-Loss und Take-Profit gelten je Trade und richten sich nach der normalen Schwankung des Coins "
+               "(ATR). Bei Take-Profit 1 wird die Hälfte verkauft und der Stop-Loss auf den Einstieg gezogen, bei "
+               "Take-Profit 2 der Rest. Gewinn-Stufe: dort legt der Bot Gewinn in den Tresor. Bot-Stopp: verliert "
+               "das Bot-Konto 30 % vom Höchststand, stirbt der Bot. Sonst steigt der Bot nach dem Signal der "
+               "Strategie aus. Zeiten in deutscher Zeit.")
 
 
 def render_chart(farm: Farm) -> None:
@@ -209,7 +214,8 @@ def render_chart(farm: Farm) -> None:
     if far:
         st.caption("Außerhalb des Bildausschnitts: " + " · ".join(f"{lv['name']} bei {_price(lv['price'])}" for lv in far))
     st.caption(f"{strategies.describe(bot.genome)} · ▲ Einstieg · ◆ Teilverkauf (Gewinn gesichert) · ▼ Ausstieg · "
-               "gestrichelt: Take-Profit (grün), Gewinn-Sicherung (gelb), Stop-Loss (orange), Liquidation (rot). "
+               "gestrichelt: Take-Profit und Gewinn-Stufe (grün), Gewinn-Sicherung (gelb), Stop-Loss (orange), "
+               "Bot-Stopp (braun), Liquidation (rot). "
                "Zeiten in deutscher Zeit.")
 
 

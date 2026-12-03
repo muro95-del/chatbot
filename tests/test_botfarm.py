@@ -534,24 +534,32 @@ def test_live_loop_follows_price_in_real_time(tmp_path, monkeypatch):
     visible = {"n": 1500}
     close = float(full["close"].iloc[1999])
     ex = FakeExchange(price=close)
-    prices = iter([close, close * 0.5])  # zweiter Tick: Kurs halbiert sich
     clock = {"t": 0.0}
+    sells = []
+    real_create = ex.create_order
+    ex.create_order = lambda *a: sells.append(clock["t"]) or real_create(*a)
+
+    def prices(*a):
+        if clock["t"] >= 30:  # danach Not-Aus, damit die Schleife endet
+            (tmp_path / "STOP").write_text("")
+        return {"BTC/USDT": close if clock["t"] < 20 else close * 0.5}  # ab dem zweiten Tick: Absturz
+
     monkeypatch.setattr(cli, "STATE_DIR", str(tmp_path))
     monkeypatch.setattr(cli.data, "from_exchange", lambda *a, **k: full.iloc[: visible["n"]].tail(1500).reset_index(drop=True))
-    monkeypatch.setattr(cli.data, "last_prices", lambda *a: {"BTC/USDT": next(prices)})
+    monkeypatch.setattr(cli.data, "last_prices", prices)
     monkeypatch.setattr(cli.time, "sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
     monkeypatch.setattr(cli.time, "time", lambda: clock["t"])
     monkeypatch.setattr(live_module, "connect", lambda name, uta=False: ex)
-    argv = ["live", "--exchange", "bitget", "--symbol", "BTC/USDT", "--capital", "100", "--real-orders"]
+    argv = ["live", "--exchange", "bitget", "--symbol", "BTC/USDT", "--capital", "100", "--real-orders", "--no-news"]
 
     cli.main(argv + ["--once"])
     visible["n"] = 2000
-    cli.main(argv + ["--tick", "10", "--interval", "60"])  # endet von selbst: der Absturz loest den Stopp aus
+    cli.main(argv + ["--tick", "10", "--interval", "60"])
     farm = Farm.load(str(tmp_path / "state.json"))
     real = json.load(open(tmp_path / "live.json"))
     assert farm.halted and not any(b.account.units for b in farm.bots)
-    assert real["units"]["BTC/USDT"] == pytest.approx(0, abs=1e-6) and ex.sent[-1][0] == "sell"
-    assert clock["t"] == 20  # reagiert beim zweiten Tick, nicht erst bei der naechsten Kerze
+    assert real["units"]["BTC/USDT"] == pytest.approx(0, abs=1e-6)
+    assert sells and sells[0] == 20  # verkauft beim zweiten Tick, nicht erst bei der naechsten Kerze
 
 
 def test_live_mode_reads_real_account_balance(tmp_path, monkeypatch, capsys):
@@ -816,24 +824,83 @@ def test_trades_record_entry_partial_sales_and_exit():
 
 def test_price_levels_match_what_actually_happens():
     cfg = FarmConfig(fee=0, slippage=0, milestones=(0.5, 1.0), epoch_bars=10**9, global_stop=0.01, max_leverage=3,
-                     funding_per_hour=0.0)
+                     funding_per_hour=0.0, atr_exits=False)
     farm = one_bot_farm(cfg, genome=strategies.normalize({**ALWAYS_IN, "symbol": "BTC/USDT", "leverage": 3}))
     run(farm, frame(np.full(30, 100.0)))
     bot = farm.bots[0]
     levels = {lv["name"]: lv["price"] for lv in farm.levels(bot)}
-    assert set(levels) == {"Take-Profit 1", "Take-Profit 2", "Stop-Loss", "Liquidation"}
-    assert levels["Take-Profit 1"] == pytest.approx(100 + 50 / 3)  # +50 % Gewinn bei 3x
-    assert levels["Stop-Loss"] == pytest.approx(90.0)  # -30 % Konto bei 3x = -10 % Kurs
-    assert levels["Liquidation"] < levels["Stop-Loss"]
+    assert set(levels) == {"Gewinn-Stufe", "Bot-Stopp", "Liquidation"}  # ohne ATR-Ausstiege kein Stop-Loss je Trade
+    assert levels["Gewinn-Stufe"] == pytest.approx(100 + 50 / 3)  # +50 % Gewinn bei 3x
+    assert levels["Bot-Stopp"] == pytest.approx(90.0)  # -30 % Konto bei 3x = -10 % Kurs
+    assert levels["Liquidation"] < levels["Bot-Stopp"]
 
-    farm.tick(levels["Take-Profit 1"] + 0.01, "t1")
-    assert farm.vault > 0 and bot.milestone_idx == 1  # TP1 hat ausgeloest
-    stop = next(lv["price"] for lv in farm.levels(bot) if lv["name"] == "Stop-Loss")
-    assert stop > levels["Stop-Loss"]  # Stop-Loss zieht mit
+    farm.tick(levels["Gewinn-Stufe"] + 0.01, "t1")
+    assert farm.vault > 0 and bot.milestone_idx == 1
+    stop = next(lv["price"] for lv in farm.levels(bot) if lv["name"] == "Bot-Stopp")
+    assert stop > levels["Bot-Stopp"]  # zieht mit
     farm.tick(stop + 0.05, "t2")
     assert bot.alive
     farm.tick(stop - 0.05, "t3")
     assert not bot.alive and "Verlust" in bot.death_reason
+
+
+def test_atr_stop_loss_and_take_profits_per_trade():
+    cfg = FarmConfig(fee=0, slippage=0, epoch_bars=10**9, global_stop=0.01, kill_drawdown=0.9, milestones=(50.0,),
+                     giveback=0.99, sl_atr=2.0, tp_atr=(2.0, 4.0), tp_fraction=0.5)
+    farm = one_bot_farm(cfg)
+    rng = np.random.default_rng(0)
+    calm = frame(100 + rng.normal(0, 0.3, 60))
+    calm["high"], calm["low"] = calm["close"] + 0.5, calm["close"] - 0.5  # ATR rund 1
+    run(farm, calm)
+    bot = farm.bots[0]
+    trade = bot.open_trade
+    entry, a = trade["entry_price"], trade["atr"]
+    assert 0.8 < a < 1.6 and trade["sl"] == pytest.approx(entry - 2 * a)
+    assert trade["tp"] == pytest.approx([entry + 2 * a, entry + 4 * a])
+    names = [lv["name"] for lv in farm.levels(bot)]
+    assert names[:3] == ["Stop-Loss", "Take-Profit 1", "Take-Profit 2"]
+
+    units = bot.account.units
+    farm.tick(entry + 2 * a + 0.01, "t1")  # Take-Profit 1: Haelfte verkauft, Stop-Loss auf Einstieg
+    assert bot.account.units == pytest.approx(units / 2) and trade["sl"] == entry and trade["tp_done"] == 1
+    assert trade["partials"][0]["reason"].startswith("Take-Profit 1")
+    farm.tick(entry - 0.01, "t2")  # zurueck auf Einstieg: Rest raus, kein Verlust
+    assert bot.account.units == 0 and trade["reason"].startswith("Stop-Loss auf Einstieg")
+    assert trade["pnl"] == pytest.approx(units / 2 * (2 * a + 0.01) - units / 2 * 0.01, abs=1e-6)
+    assert bot.rearm and bot.alive
+
+    farm.step(calm, 59)  # Signal ist weiter "investiert": kein sofortiger Wiedereinstieg
+    assert bot.account.units == 0
+    farm._signal = lambda b, df: np.zeros(len(df))
+    farm.step(calm, 59)  # Signal einmal aus ...
+    farm._signal = lambda b, df: np.ones(len(df))
+    farm.step(calm, 59)  # ... dann wieder an: neuer Trade
+    assert bot.account.units > 0 and len(bot.trades) == 2
+
+
+def test_atr_stop_loss_in_a_candle_and_short_targets():
+    cfg = FarmConfig(fee=0, slippage=0, epoch_bars=10**9, global_stop=0.01, kill_drawdown=0.9, allow_short=True)
+    short = strategies.normalize({**ALWAYS_IN, "symbol": "BTC/USDT", "side": "short"})
+    farm = one_bot_farm(cfg, genome=short)
+    calm = frame(np.full(40, 100.0))
+    calm["high"], calm["low"] = 100.5, 99.5
+    run(farm, calm.iloc[:39])
+    trade = farm.bots[0].open_trade
+    assert trade["sl"] > trade["entry_price"] > trade["tp"][0] > trade["tp"][1]  # Short: Stop oben, Ziele unten
+    spike = calm.copy()
+    spike.loc[39, "high"] = trade["sl"] + 1  # Docht nach oben innerhalb der Kerze
+    farm.step(spike, 39)
+    assert trade["exit_price"] == trade["sl"] and trade["reason"].startswith("Stop-Loss")
+
+
+def test_backtest_with_exits_cuts_losses():
+    crash = frame(np.concatenate([np.linspace(100, 104, 300), np.linspace(104, 70, 60)]))
+    crash["high"], crash["low"] = crash["close"] * 1.002, crash["close"] * 0.998
+    g = strategies.normalize(ALWAYS_IN)
+    cfg = FarmConfig()
+    without = backtest(g, crash, 0.001, 0.0005, 50)
+    with_exits = backtest(g, crash, 0.001, 0.0005, 50, 0.0, cfg.exits())
+    assert with_exits["max_drawdown"] < without["max_drawdown"]
 
 
 def test_short_levels_and_liquidation_are_recorded():

@@ -58,6 +58,12 @@ class Account:
         self.cash -= out
         return out
 
+    def close_part(self, fraction: float, price: float, fee: float, slippage: float) -> float:
+        """Einen Teil der Position verkaufen; der Erloes bleibt im Konto."""
+        value = self._close(min(max(fraction, 0.0), 1.0), price, fee, slippage)
+        self.cash += value
+        return value
+
     def liquidated(self, price: float) -> bool:
         """Wuerde die Boerse die Position bei diesem Kurs zwangsweise schliessen?"""
         if self.units == 0:
@@ -108,6 +114,7 @@ class Bot:
     died_bar: int | None = None
     final_profit: float | None = None
     trades: list[dict] = field(default_factory=list)  # Einstiege, Teilverkaeufe und Ausstiege
+    rearm: bool = False  # nach Stop-Loss/Take-Profit erst wieder einsteigen, wenn das Signal einmal aus war
 
     def __post_init__(self) -> None:
         if not self.peak_equity:

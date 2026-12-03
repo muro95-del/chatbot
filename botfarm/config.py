@@ -39,6 +39,14 @@ class FarmConfig:
     giveback: float = 0.30
     giveback_min_profit: float = 0.10  # erst ab +10 % Gewinn aktiv
 
+    # --- Stop-Loss und Take-Profit je Trade ------------------------------
+    # Abstaende in Vielfachen der ATR (durchschnittliche Kerzen-Schwankung des Coins).
+    atr_exits: bool = True
+    atr_period: int = 14
+    sl_atr: float = 2.0  # Stop-Loss: so weit gegen die Position
+    tp_atr: tuple[float, ...] = (2.0, 4.0)  # Take-Profit 1, 2: so weit fuer die Position
+    tp_fraction: float = 0.5  # bei Take-Profit 1 wird dieser Anteil verkauft, Stop-Loss auf Einstieg
+
     # --- Leben und Sterben -----------------------------------------------
     epoch_bars: int = 168  # alle 168 Kerzen (1 Woche bei 1h) wird Bilanz gezogen
     retry_bars: int = 12  # ohne lebenden Bot: so oft wird erneut nach einer Strategie gesucht
@@ -69,7 +77,7 @@ class FarmConfig:
     @classmethod
     def from_dict(cls, data: dict) -> "FarmConfig":
         data = dict(data)
-        for key in ("milestones", "symbols"):
+        for key in ("milestones", "symbols", "tp_atr"):
             if key in data:
                 data[key] = tuple(data[key])
         known = {f for f in cls.__dataclass_fields__}
@@ -84,3 +92,8 @@ class FarmConfig:
     @property
     def funding_per_bar(self) -> float:
         return self.funding_per_hour * self.bar_minutes / 60
+
+    def exits(self) -> dict | None:
+        if not self.atr_exits:
+            return None
+        return {"period": self.atr_period, "sl": self.sl_atr, "tp": tuple(self.tp_atr), "fraction": self.tp_fraction}

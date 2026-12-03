@@ -27,6 +27,7 @@ class Farm:
         self.prices: dict[str, float] = {}  # letzter Kurs je Coin
         self.tick_ts: str | None = None
         self._now: str | None = None  # Zeit des aktuellen Schritts, fuer die Trade-Historie
+        self._atrs: dict = {}
         self.news: dict[str, float] = {}  # Nachrichten-Stimmung je Coin (BTC, ETH, ...)
         self.market: dict[str, dict] = {}  # Marktauswertung je Handelspaar
         self.halted = ""
@@ -98,14 +99,21 @@ class Farm:
                     self._kill(bot, price, "Position liquidiert (Hebel)")
                     continue
                 acct.funding(price, cfg.funding_per_bar)
+            if acct.units:
+                self._check_exits(bot, acct, float(df["low"].iloc[i]), float(df["high"].iloc[i]))
             target = self._signal(bot, df)[i]
+            if bot.rearm:  # nach Stop-Loss/Take-Profit: erst neu einsteigen, wenn das Signal einmal aus war
+                if target < 0.5:
+                    bot.rearm = False
+                if not acct.units:
+                    target = 0.0
             mood = self.news.get(self.symbol_of(bot).split("/")[0], 0.0)
             reason = "Signal der Strategie"
             if bot.side * mood <= -cfg.news_block:  # Nachrichten sprechen klar gegen diese Richtung
                 if target >= 0.5 and acct.units and bot.status == "active":
                     self._event("news", f"steigt wegen Nachrichten aus (Stimmung {mood:+.2f})", bot)
                 target, reason = 0.0, f"Nachrichten (Stimmung {mood:+.2f})"
-            self._trade_to(bot, acct, target, price, reason)
+            self._trade_to(bot, acct, target, price, reason, self._atr(bot, df, i))
             equity = acct.equity(price)
             if bot.prev_equity > 0:
                 bot.perf *= equity / bot.prev_equity
@@ -154,11 +162,15 @@ class Farm:
                 if bot.risky and bot.shadow and bot.shadow.liquidated(price):
                     self._liquidate(bot, bot.shadow, price)
                     self._kill(bot, price, "in der Probezeit liquidiert (Hebel)")
+                elif bot.shadow and bot.shadow.units:
+                    self._check_exits(bot, bot.shadow, price, price)
                 continue
             if bot.risky and bot.account.liquidated(price):
                 self._liquidate(bot, bot.account, price)
                 self._kill(bot, price, "Position liquidiert (Hebel)")
                 continue
+            if bot.account.units:
+                self._check_exits(bot, bot.account, price, price)
             equity = bot.account.equity(price)
             if bot.prev_equity > 0:
                 bot.perf *= equity / bot.prev_equity
@@ -249,7 +261,8 @@ class Farm:
             self._kill(bot, price, f"Probezeit nicht bestanden ({result:+.1%})")
 
     # ------------------------------------------------------------------ Trade-Historie
-    def _trade_to(self, bot: Bot, acct: Account, target: float, price: float, reason: str) -> None:
+    def _trade_to(self, bot: Bot, acct: Account, target: float, price: float, reason: str,
+                  atr_value: float | None = None) -> None:
         """Position setzen und Einstieg bzw. Ausstieg in der Historie festhalten."""
         cfg = self.config
         was, cash_before = acct.units, acct.cash
@@ -263,9 +276,51 @@ class Farm:
                 "invested": cash_before, "partials": [], "proceeds": 0.0,
                 "exit_ts": None, "exit_price": None, "pnl": None, "reason": "",
             })
+            exits = cfg.exits()
+            if exits and atr_value and atr_value > 0:
+                stop, targets = strategies.exit_levels(acct.entry, atr_value, bot.side, exits)
+                bot.trades[-1].update(sl=stop, tp=targets, tp_done=0, atr=atr_value)
             bot.trades = bot.trades[-50:]
         elif was and not acct.units:
             self._close_trade(bot, acct, price, reason, already_closed=True)
+
+    def _atr(self, bot: Bot, df: pd.DataFrame, i: int) -> float | None:
+        if not self.config.atr_exits:
+            return None
+        key = (self.symbol_of(bot), len(df), str(df["timestamp"].iloc[-1]))
+        if key not in self._atrs:
+            self._atrs = {k: v for k, v in self._atrs.items() if k[0] != key[0]}
+            self._atrs[key] = strategies.atr(df, self.config.atr_period)
+        return float(self._atrs[key][i])
+
+    def _check_exits(self, bot: Bot, acct: Account, low: float, high: float) -> None:
+        """Stop-Loss und Take-Profit des offenen Trades pruefen (bei einer Kerze: Tief und Hoch).
+        Stop-Loss geht vor, falls in derselben Kerze beides erreicht wurde."""
+        trade, cfg = bot.open_trade, self.config
+        if not trade or "sl" not in trade or not acct.units:
+            return
+        side = 1 if acct.units > 0 else -1
+        adverse, favour = (low, high) if side > 0 else (high, low)
+        if side * (adverse - trade["sl"]) <= 0:
+            name = "Stop-Loss auf Einstieg" if trade["tp_done"] else "Stop-Loss"
+            self._trade_to(bot, acct, 0, trade["sl"], f"{name} bei {trade['sl']:.6g}")
+            bot.rearm = True
+            self._event("stop", f"{name}: {trade['symbol']} bei {trade['sl']:.6g}, Ergebnis {trade['pnl']:+.2f}", bot)
+            return
+        while acct.units and trade["tp_done"] < len(trade["tp"]) and side * (favour - trade["tp"][trade["tp_done"]]) >= 0:
+            level, k = trade["tp"][trade["tp_done"]], trade["tp_done"] + 1
+            if k == len(trade["tp"]):
+                self._trade_to(bot, acct, 0, level, f"Take-Profit {k} bei {level:.6g}")
+                bot.rearm = True
+                self._event("tp", f"Take-Profit {k}: {trade['symbol']} bei {level:.6g}, Ergebnis {trade['pnl']:+.2f}", bot)
+                return
+            value = acct.close_part(cfg.tp_fraction, level, cfg.fee, cfg.slippage)
+            trade["proceeds"] += value
+            trade["partials"].append({"ts": self._now or self.last_ts, "price": level, "amount": round(value, 4),
+                                      "reason": f"Take-Profit {k}: {cfg.tp_fraction:.0%} verkauft, Stop-Loss auf Einstieg"})
+            trade["tp_done"], trade["sl"] = k, trade["entry_price"]
+            self._event("tp", f"Take-Profit {k}: {cfg.tp_fraction:.0%} von {trade['symbol']} bei {level:.6g} verkauft, "
+                              "Stop-Loss auf Einstieg gezogen", bot)
 
     def _close_trade(self, bot: Bot, acct: Account, price: float, reason: str, already_closed: bool = False) -> None:
         trade = bot.open_trade
@@ -311,21 +366,32 @@ class Farm:
         return (acct.units * acct.entry - acct.margin) / (acct.units * (1 - sign * MAINTENANCE))
 
     def levels(self, bot: Bot) -> list[dict]:
-        """Preismarken der offenen Position: wo gesichert wird, wo der Bot stirbt, wo liquidiert wird."""
+        """Preismarken der offenen Position: Stop-Loss und Take-Profit des Trades, Gewinn-Stufen,
+        Bot-Stopp und Liquidation."""
         cfg = self.config
         acct = bot.shadow if bot.status == "probation" else bot.account
+        trade = bot.open_trade
         if not bot.alive or not acct or not acct.units:
             return []
         out = []
+        if trade and "sl" in trade:
+            out.append({"kind": "sl", "name": "Stop-Loss", "price": trade["sl"],
+                        "note": "verkauft alles" + (" (auf Einstieg gezogen, Rest abgesichert)" if trade["tp_done"]
+                                                    else f" ({cfg.sl_atr:g}× ATR gegen die Position)")})
+            for k, level in enumerate(trade["tp"], 1):
+                if k > trade["tp_done"]:
+                    last = k == len(trade["tp"])
+                    out.append({"kind": "tp", "name": f"Take-Profit {k}", "price": level,
+                                "note": "verkauft den Rest" if last else
+                                        f"verkauft {cfg.tp_fraction:.0%}, Stop-Loss danach auf Einstieg"})
         if bot.status == "active":
             base, done = bot.start_capital, bot.secured + bot.given
-            for k in range(2):
-                level = cfg.milestone(bot.milestone_idx + k) * base
-                price = self._price_for_equity(acct, level + base - done)
-                if price:
-                    out.append({"kind": "tp", "name": f"Take-Profit {k + 1}", "price": price,
-                                "note": f"sichert {cfg.secure_min:.0%} bis {cfg.secure_max:.0%} des Gewinns "
-                                        f"(Gewinn-Stufe {level:.2f})"})
+            level = cfg.milestone(bot.milestone_idx) * base
+            price = self._price_for_equity(acct, level + base - done)
+            if price:
+                out.append({"kind": "secure", "name": "Gewinn-Stufe", "price": price,
+                            "note": f"legt {cfg.secure_min:.0%} bis {cfg.secure_max:.0%} des Gewinns in den Tresor "
+                                    f"(Gewinn {level:.2f})"})
             if bot.giveback_armed and bot.peak_profit >= cfg.giveback_min_profit * base:
                 price = self._price_for_equity(acct, bot.peak_profit * (1 - cfg.giveback) + base - done)
                 if price:
@@ -334,9 +400,8 @@ class Farm:
                                         "vom Höchststand zurückfällt"})
             price = self._price_for_equity(acct, bot.peak_equity * (1 - cfg.kill_drawdown))
             if price:
-                out.append({"kind": "sl", "name": "Stop-Loss", "price": price,
-                            "note": f"{cfg.kill_drawdown:.0%} unter dem Höchststand: alles verkaufen, Bot stirbt "
-                                    "(zieht mit dem Höchststand nach)"})
+                out.append({"kind": "botstop", "name": "Bot-Stopp", "price": price,
+                            "note": f"Bot-Konto {cfg.kill_drawdown:.0%} unter Höchststand: alles verkaufen, Bot stirbt"})
         if bot.risky:
             out.append({"kind": "liq", "name": "Liquidation", "price": self._liquidation_price(acct),
                         "note": f"Sicherheit aufgebraucht ({bot.leverage}x Hebel)"})
@@ -488,7 +553,7 @@ class Farm:
             if json.dumps(genome, sort_keys=True) in taken:
                 continue
             df, warmup = window(genome["symbol"])
-            stats = backtest(genome, df, cfg.fee, cfg.slippage, warmup, cfg.funding_per_bar)
+            stats = backtest(genome, df, cfg.fee, cfg.slippage, warmup, cfg.funding_per_bar, cfg.exits())
             if (
                 stats["return"] <= 0
                 or stats["max_drawdown"] > cfg.backtest_max_drawdown
@@ -542,7 +607,8 @@ class Farm:
             target = farm._signal(bot, frames[farm.symbol_of(bot)])[i]
             if bot.side * farm.news.get(farm.symbol_of(bot).split("/")[0], 0.0) <= -config.news_block:
                 target = 0.0
-            farm._trade_to(bot, bot.account, target, farm.price_of(bot), "Signal der Strategie")
+            df = frames[farm.symbol_of(bot)]
+            farm._trade_to(bot, bot.account, target, farm.price_of(bot), "Signal der Strategie", farm._atr(bot, df, i))
         return farm
 
     def to_dict(self) -> dict:

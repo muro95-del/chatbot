@@ -157,3 +157,20 @@ def describe(genome: dict) -> str:
     if genome.get("side") == "short" or genome.get("leverage", 1) > 1:
         text += f" [{'Short' if genome.get('side') == 'short' else 'Long'} {genome.get('leverage', 1)}x]"
     return text
+
+
+def atr(df: pd.DataFrame, period: int = 14) -> np.ndarray:
+    """Average True Range: durchschnittliche Schwankung einer Kerze, nur aus vergangenen Daten."""
+    high = df["high"].astype(float).to_numpy()
+    low = df["low"].astype(float).to_numpy()
+    close = df["close"].astype(float).to_numpy()
+    prev = np.concatenate([[close[0]], close[:-1]])
+    true_range = np.maximum(high - low, np.maximum(np.abs(high - prev), np.abs(low - prev)))
+    return pd.Series(true_range).ewm(alpha=1 / period, adjust=False).mean().to_numpy()
+
+
+def exit_levels(entry: float, atr_value: float, side: int, exits: dict) -> tuple[float, list[float]]:
+    """Stop-Loss und Take-Profit-Kurse fuer einen neuen Trade."""
+    stop = entry - side * exits["sl"] * atr_value
+    targets = [entry + side * k * atr_value for k in exits["tp"]]
+    return stop, targets

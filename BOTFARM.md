@@ -155,11 +155,25 @@ Trend, RSI, Schwankung, Nachrichten-Stimmung) und die bewerteten Nachrichten.
 
 - **Offene Positionen:** je Bot Coin, Richtung und Hebel, Einstiegszeit und -kurs, aktueller Kurs,
   Einsatz, offenes Ergebnis und die Kursmarken.
-- **Kursmarken:** Take-Profit 1 und 2 (dort wird ein Teil des Gewinns gesichert, der Rest läuft
-  weiter), Gewinn-Sicherung (wenn der Gewinn 30 % vom Höchststand zurückfällt), Stop-Loss (dort
-  verkauft der Bot alles und stirbt; zieht mit dem Höchststand nach) und bei Hebel die
-  Liquidation. Den normalen Ausstieg bestimmt das Signal der Strategie; dafür gibt es keinen
-  festen Kurs.
+- **Stop-Loss und Take-Profit je Trade:** Beim Einstieg setzt der Bot einen Stop-Loss 2× ATR
+  gegen die Position und zwei Take-Profits 2× und 4× ATR dafür (ATR = durchschnittliche
+  Schwankung einer Kerze des Coins). Bei Take-Profit 1 wird die Hälfte verkauft und der Stop-Loss
+  auf den Einstieg gezogen, bei Take-Profit 2 der Rest. Nach einem Stop-Loss oder Take-Profit
+  steigt der Bot erst wieder ein, wenn das Signal einmal aus war. Geprüft wird bei jedem Live-Kurs
+  und mit Hoch und Tief jeder Kerze; liegen Stop-Loss und Take-Profit in derselben Kerze, zählt
+  vorsichtshalber der Stop-Loss. Einstellbar in `botfarm/config.py` (`sl_atr`, `tp_atr`,
+  `tp_fraction`, `atr_exits`). Die Backtests rechnen genauso.
+- **Weitere Kursmarken:** Gewinn-Stufe (dort legt der Bot Gewinn in den Tresor),
+  Gewinn-Sicherung (wenn der Gewinn 30 % vom Höchststand zurückfällt), Bot-Stopp (Bot-Konto 30 %
+  unter Höchststand: Bot stirbt) und bei Hebel die Liquidation. Sonst steigt der Bot nach dem
+  Signal der Strategie aus.
+- **Stop-Loss liegt nicht bei der Börse.** Der Bot prüft ihn selbst. Ist der Rechner aus, greift
+  er nicht. Bei Kurssprüngen wird zu einem schlechteren Kurs verkauft.
+
+Auf echten Bitget-Kursen (Ende November bis 3. Dezember; Strategien auf den ersten zwei Dritteln
+gewählt, auf dem letzten Drittel geprüft) brachten die zehn besten Strategien im Schnitt:
+15-Minuten-Kerzen −8,0 % ohne und −0,2 % mit Stop-Loss (größter Einbruch 12,0 % gegen 4,8 %),
+Stunden-Kerzen +0,5 % ohne und +2,6 % mit Stop-Loss.
 - **Chart je Bot:** Kerzen und Live-Kurs des Coins, die Kursmarken als Linien, Einstiege (▲),
   Teilverkäufe (◆) und Ausstiege (▼).
 - **Trades:** alle Einstiege und Ausstiege mit Zeit, Kurs, Teilverkäufen, Ergebnis und Grund.
